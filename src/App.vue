@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { RouterLink, RouterView } from "vue-router";
-import { Text } from "@acrux/ui/base";
+import { Text } from "@/components/acrux-ui/base";
 </script>
 
 <template>

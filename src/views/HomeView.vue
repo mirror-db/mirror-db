@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import DebianIcon from "@iconify-vue/selfhst/debian";
-import { Text } from "@acrux/ui/base";
+import { Text } from "@/components/acrux-ui/base";
 
 import ModuleCard from "@/components/ModuleCard.vue";
 import { MdbServer } from "@/config/endpoints";

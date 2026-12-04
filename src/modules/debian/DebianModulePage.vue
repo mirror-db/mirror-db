@@ -1,16 +1,16 @@
 <script setup lang="ts">
 import { reactive, ref, watch } from "vue";
-import { Text } from "@acrux/ui/base";
-import { CodeBlock, Notice } from "@acrux/ui/display";
-import { PageDetail } from "@acrux/ui/page";
-import { Button } from "@acrux/ui/ui/button";
+import { Text } from "@/components/acrux-ui/base";
+import { CodeBlock, Notice } from "@/components/acrux-ui/display";
+import { PageDetail } from "@/components/acrux-ui/page";
+import { Button } from "@/components/ui/button";
 import {
   FieldDescription,
   FieldLabel,
   FieldLegend,
   FieldSet,
-} from "@acrux/ui/ui/field";
-import { Input } from "@acrux/ui/ui/input";
+} from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
 import { DebianComponents, DebianReleases } from "@server/conf/apt/presets/os";
 
 import { MdbEndpoints } from "@/config/endpoints";

@@ -2,9 +2,6 @@
 @import "tw-animate-css";
 @import "shadcn-vue/tailwind.css";
 
-/* The linked source-only Acrux package is outside Tailwind's normal app scan. */
-@source "../../node_modules/@acrux/ui/src";
-
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {

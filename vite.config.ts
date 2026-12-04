@@ -59,7 +59,6 @@ export default defineConfig({
     htmlOutputRemap(htmlRemap),
   ],
   resolve: {
-    dedupe: ["vue", "vue-router", "@vueuse/core"],
     alias: {
       "@": fileURLToPath(new URL("./src", import.meta.url)),
       "@server": fileURLToPath(new URL("./server", import.meta.url)),
