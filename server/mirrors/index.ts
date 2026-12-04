@@ -8,21 +8,15 @@ import { charts } from "./charts";
 import { aptMirrors } from "./apt-mirrors";
 import { debianSnapshot } from "./debian-snapshot";
 import { webMirrors } from "./web-mirrors";
+import { DockerHubRegistry, OciRegistries } from "./oci-registries";
 
 // Simple anonymous-passthrough OCI registries — the proxy follows each
 // registry's own token challenge, so only the upstream host differs. Mirrors
 // needing extra logic (login, path rewrites, an index) live in their own
 // subdirectory, like ./docker.
-const simpleRegistries: Mirror[] = [
-  createRegistryHost({ host: "ghcr", upstream: "ghcr.io" }),
-  createRegistryHost({ host: "gcr", upstream: "gcr.io" }),
-  createRegistryHost({ host: "k8s", upstream: "registry.k8s.io" }),
-  createRegistryHost({ host: "quay", upstream: "quay.io" }),
-  createRegistryHost({ host: "mcr", upstream: "mcr.microsoft.com" }),
-  createRegistryHost({ host: "nvcr", upstream: "nvcr.io" }),
-  createRegistryHost({ host: "ocr", upstream: "container-registry.oracle.com" }),
-  createRegistryHost({ host: "lscr", upstream: "lscr.io" })
-];
+const simpleRegistries: Mirror[] = OciRegistries
+  .filter(({ host }) => host !== DockerHubRegistry.host)
+  .map((registry) => createRegistryHost(registry));
 
 /** Every mirror, regardless of how it is routed (subdomain or path prefix). */
 export const mirrors: Mirror[] = [

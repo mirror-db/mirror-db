@@ -16,7 +16,7 @@ const DebianKeyring = "/usr/share/keyrings/debian-archive-keyring.gpg";
 const UbuntuKeyring = "/usr/share/keyrings/ubuntu-archive-keyring.gpg";
 
 export const DebianComponents = ["main", "contrib", "non-free", "non-free-firmware"];
-const UbuntuComponents = ["main", "restricted", "universe", "multiverse"];
+export const UbuntuComponents = ["main", "restricted", "universe", "multiverse"];
 
 /** Debian archive releases, with the suite set each one publishes. */
 export const DebianReleases = [
@@ -39,11 +39,28 @@ export const DebianReleases = [
   },
 ];
 
-const UbuntuReleases = [
-  { version: "22.04", codename: "jammy" },
-  { version: "24.04", codename: "noble" },
-  { version: "26.04", codename: "resolute" },
-  { version: "26.10", codename: "stonking" },
+/** Ubuntu archive releases and the pockets published for each one. */
+export const UbuntuReleases = [
+  {
+    version: "22.04",
+    codename: "jammy",
+    suites: ["jammy", "jammy-updates", "jammy-backports", "jammy-security"],
+  },
+  {
+    version: "24.04",
+    codename: "noble",
+    suites: ["noble", "noble-updates", "noble-backports", "noble-security"],
+  },
+  {
+    version: "26.04",
+    codename: "resolute",
+    suites: ["resolute", "resolute-updates", "resolute-backports", "resolute-security"],
+  },
+  {
+    version: "26.10",
+    codename: "stonking",
+    suites: ["stonking", "stonking-updates", "stonking-backports", "stonking-security"],
+  },
 ];
 
 /**
@@ -91,17 +108,11 @@ export function registerDebianPresets(registry: AptPresetRegistry): void {
 
 export function registerUbuntuPresets(registry: AptPresetRegistry): void {
   for (const release of UbuntuReleases) {
-    const { codename } = release;
     registry.register(
-      [`ubuntu-${release.version}`, `ubuntu-${codename}`],
+      [`ubuntu-${release.version}`, `ubuntu-${release.codename}`],
       aptPreset({
         mount: "ubuntu",
-        suites: [
-          codename,
-          `${codename}-updates`,
-          `${codename}-backports`,
-          `${codename}-security`,
-        ],
+        suites: release.suites,
         components: UbuntuComponents,
         keyring: UbuntuKeyring,
       }),

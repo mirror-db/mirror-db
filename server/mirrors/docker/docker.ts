@@ -13,10 +13,12 @@ import {
 } from "@server/pkgs/oci/registry-proxy";
 import { mdbfetch } from "@server/pkgs/fetch";
 
+import { DockerHubRegistry } from "../oci-registries";
+
 /** KV key holding the Docker Hub credentials. */
 export const KV_KEY = "creds:docker-hub";
 /** Docker Hub OCI registry host. */
-export const UPSTREAM = "registry-1.docker.io";
+export const UPSTREAM = DockerHubRegistry.upstream;
 /** Docker Hub token service. */
 const TOKEN_SERVICE = "registry.docker.io";
 const TOKEN_REALM = "https://auth.docker.io/token";

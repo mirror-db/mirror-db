@@ -12,7 +12,7 @@ import { notFoundResponse } from "./not-found";
 import type { Mirror, MountContext } from "./types";
 
 /** Client-side routes the SPA owns (see `src/router/`). */
-const SPA_ROUTES = new Set(["/", "/about", "/guide/debian"]);
+const SPA_ROUTES = new Set(["/", "/about", "/guide/debian", "/guide/ubuntu", "/guide/docker"]);
 
 /** Mount names advertised on the 404 page, in a stable order. */
 const MOUNTS = mirrors

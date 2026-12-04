@@ -158,7 +158,7 @@ describe("front door — unknown paths", () => {
 
   it("serves the SPA shell only on routes the client app owns", async () => {
     const worker = await loadWorker();
-    for (const path of ["/", "/about", "/guide/debian"]) {
+    for (const path of ["/", "/about", "/guide/debian", "/guide/ubuntu", "/guide/docker"]) {
       const res = await worker.fetch(req(path, { accept: "text/html" }));
       expect(res.status).toBe(200);
       expect(await res.text()).toContain("<title>app</title>");

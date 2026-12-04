@@ -1,74 +1,69 @@
+import { OciRegistries } from "@server/mirrors/oci-registries";
+
 export interface MdbEndpointLocation {
   origin: string;
   protocol: string;
   host: string;
 }
 
-export const MdbOciHosts = [
-  "dcr",
-  "ghcr",
-  "gcr",
-  "k8s",
-  "quay",
-  "mcr",
-  "nvcr",
-  "ocr",
-  "lscr",
-] as const;
+export const MdbOciHosts = OciRegistries.map(({ host }) => host);
 
 /** Build every public endpoint from the origin the browser actually reached. */
 export function createMdbEndpoints({ origin, protocol, host }: MdbEndpointLocation) {
-  const path = (name: string) => `${origin}/${name}`;
+  const subpath = (name: string) => `${origin}/${name}`;
+  const subhost = (name: string) => `${protocol}//${name}.${host}`;
   const oci = Object.fromEntries(
-    MdbOciHosts.map((name) => [name, `${protocol}//${name}.${host}`]),
-  ) as Record<(typeof MdbOciHosts)[number], string>;
+    MdbOciHosts.map((name) => [name, subhost(name)]),
+  ) as Record<(typeof OciRegistries)[number]["host"], string>;
 
   return {
     server: origin,
-    api: path("api"),
-    keys: path("keys"),
-    scripts: path("scripts"),
+    api: subpath("api"),
+    keys: subpath("keys"),
+    scripts: subpath("scripts"),
     conf: {
-      root: path("conf"),
-      apt: path("conf/apt"),
+      root: subpath("conf"),
+      apt: subpath("conf/apt"),
     },
-    speedtest: path("speedtest"),
-    relaytest: path("relaytest"),
-    npm: path("npm"),
-    pypi: path("pypi"),
-    charts: path("charts"),
+    speedtest: subpath("speedtest"),
+    relaytest: subpath("relaytest"),
+    npm: subpath("npm"),
+    pypi: subpath("pypi"),
+    charts: subpath("charts"),
     oci,
     apt: {
-      debian: path("debian"),
-      debianPorts: path("debian-ports"),
-      debianSecurity: path("debian-security"),
-      ubuntu: path("ubuntu"),
-      ubuntuPorts: path("ubuntu-ports"),
-      mise: path("mise"),
-      syncthingPkgs: path("syncthing-pkgs"),
-      hashicorp: path("hashicorp"),
-      opentofu: path("opentofu"),
-      githubCli: path("github-cli"),
-      gitlabRunnerDeb: path("gitlab-runner-deb"),
+      debian: subpath("debian"),
+      debianPorts: subpath("debian-ports"),
+      debianSecurity: subpath("debian-security"),
+      ubuntu: subpath("ubuntu"),
+      ubuntuPorts: subpath("ubuntu-ports"),
+      mise: subpath("mise"),
+      syncthingPkgs: subpath("syncthing-pkgs"),
+      hashicorp: subpath("hashicorp"),
+      opentofu: subpath("opentofu"),
+      githubCli: subpath("github-cli"),
+      gitlabRunnerDeb: subpath("gitlab-runner-deb"),
     },
     files: {
-      anaconda: path("anaconda"),
-      cuda: path("cuda"),
-      debianCd: path("debian-cd"),
-      debianCloud: path("debian-cloud"),
-      debianSnapshot: path("debian-snapshot"),
-      dockerCe: path("docker-ce"),
-      ghProxy: path("gh-proxy"),
-      goReleases: path("go-releases"),
-      kubeReleases: path("kube-releases"),
-      kubernetes: path("kubernetes"),
-      libnvidiaContainer: path("libnvidia-container"),
-      microsoft: path("microsoft"),
-      nodejs: path("nodejs"),
-      pigsty: path("pigsty"),
-      ubuntuCd: path("ubuntu-cd"),
-      ubuntuCloud: path("ubuntu-cloud"),
-      ubuntuReleases: path("ubuntu-releases"),
+      anaconda: subpath("anaconda"),
+      cuda: subpath("cuda"),
+      debianCd: subpath("debian-cd"),
+      debianCloud: subpath("debian-cloud"),
+      debianSnapshot: subpath("debian-snapshot"),
+      dockerCe: subpath("docker-ce"),
+      ghProxy: subpath("gh-proxy"),
+      goReleases: subpath("go-releases"),
+      kubeReleases: subpath("kube-releases"),
+      kubernetes: subpath("kubernetes"),
+      libnvidiaContainer: subpath("libnvidia-container"),
+      microsoft: subpath("microsoft"),
+      nodejs: subpath("nodejs"),
+      pigsty: subpath("pigsty"),
+      ubuntuCd: subpath("ubuntu-cd"),
+      ubuntuCloud: subpath("ubuntu-cloud"),
+      ubuntuReleases: subpath("ubuntu-releases"),
     },
   };
 }
+
+export type MdbEndpointCatalog = ReturnType<typeof createMdbEndpoints>;

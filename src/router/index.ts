@@ -22,6 +22,18 @@ const router = createRouter({
       component: () => import("../modules/debian/DebianModulePage.vue"),
       meta: { title: "Debian APT 配置" },
     },
+    {
+      path: "/guide/ubuntu",
+      name: "ubuntu-guide",
+      component: () => import("../modules/ubuntu/UbuntuModulePage.vue"),
+      meta: { title: "Ubuntu APT 配置" },
+    },
+    {
+      path: "/guide/docker",
+      name: "docker-guide",
+      component: () => import("../modules/docker/DockerModulePage.vue"),
+      meta: { title: "Docker 安装配置" },
+    },
   ],
 });
 

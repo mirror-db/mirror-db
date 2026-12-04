@@ -30,8 +30,8 @@ this context instead of stripping their own prefix again.
   normalised first: a request without a valid `X-MDB-Relay-Host` loses any
   `X-MDB-Relay` request header, so a direct client cannot inject response
   control. Everything else is a static asset or a **real 404** — the SPA
-  shell is only served for `/`, `/about` and `/guide/debian` (the routes
-  `src/router/` owns).
+  shell is only served for `/`, `/about`, `/guide/debian`, `/guide/ubuntu` and
+  `/guide/docker` (the routes `src/router/` owns).
   An unknown first segment must never fall through to the SPA: a 404 page
   ([server/not-found.ts](server/not-found.ts)) answers in two flavours —
   HTML + countdown redirect home for a browser, plain text + the mount list for
