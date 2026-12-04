@@ -9,7 +9,7 @@ import { Text } from "@/components/acrux-ui/base";
       <div class="mx-auto flex min-h-14 w-full max-w-5xl flex-wrap items-center justify-between gap-3 px-4">
         <Text variant="large">
           <RouterLink to="/" class="tracking-tight outline-none focus-visible:ring-2 focus-visible:ring-ring">
-            mirror-db
+            MirrorDB
           </RouterLink>
         </Text>
         <nav aria-label="主导航" class="flex items-center gap-4 text-xs">

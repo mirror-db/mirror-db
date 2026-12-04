@@ -9,11 +9,8 @@ import { MdbServer } from "@/config/endpoints";
 <template>
   <section class="mx-auto flex w-full max-w-5xl flex-col gap-8 px-4 py-8">
     <header class="flex flex-col gap-2">
-      <Text variant="h1">mirror-db</Text>
+      <Text variant="h1">{{ MdbServer }}</Text>
       <Text variant="lead">面向软件包与镜像仓库的免登录镜像服务。</Text>
-      <Text variant="muted">
-        当前站点：<Text variant="inlineCode">{{ MdbServer }}</Text>
-      </Text>
     </header>
 
     <nav aria-label="配置工具">

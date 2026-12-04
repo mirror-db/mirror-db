@@ -18,7 +18,7 @@ describe("renderDebianConfiguration", () => {
       "https://relay.example.com:8443",
     );
 
-    expect(result.filename).toBe("debian-trixie.sources");
+    expect(result.filename).toBe("debian.sources");
     expect(result.source).toContain(
       "URIs: https://relay.example.com:8443/debian/\n",
     );
@@ -51,6 +51,17 @@ describe("renderDebianConfiguration", () => {
     expect(source).not.toContain("Components:");
   });
 
+  it("uses debian.sources for every release", async () => {
+    for (const version of ["12", "13", "14"]) {
+      const result = await renderDebianConfiguration(
+        createDebianFormState(version),
+        "https://mirs.uk",
+      );
+      expect(result.filename).toBe("debian.sources");
+      expect(result.script).toContain("/etc/apt/sources.list.d/debian.sources");
+    }
+  });
+
   it("rejects an empty Suites override instead of retaining stale output", async () => {
     const state = createDebianFormState();
     state.suites = [];
@@ -71,8 +82,8 @@ describe("renderDebianConfiguration", () => {
 describe("createDebianInstallScript", () => {
   it("uses a quoted heredoc and exactly the rendered source", () => {
     const source = "Types: deb\nSuites: trixie\n";
-    expect(createDebianInstallScript(source, "trixie")).toBe(
-      "install -m 0644 /dev/stdin /etc/apt/sources.list.d/debian-trixie.sources <<'EOF'\n" +
+    expect(createDebianInstallScript(source)).toBe(
+      "install -m 0644 /dev/stdin /etc/apt/sources.list.d/debian.sources <<'EOF'\n" +
         source +
         "EOF\n",
     );

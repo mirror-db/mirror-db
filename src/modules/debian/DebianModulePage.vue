@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { reactive, ref, watch } from "vue";
+import { Form } from "@/components/acrux-ui/actions";
 import { Text } from "@/components/acrux-ui/base";
-import { CodeBlock, Notice } from "@/components/acrux-ui/display";
+import { Card, CodeBlock, Notice } from "@/components/acrux-ui/display";
+import { ChoiceGroup, ChoiceItem } from "@/components/acrux-ui/fields";
 import { PageDetail } from "@/components/acrux-ui/page";
-import { Button } from "@/components/ui/button";
 import {
   FieldDescription,
   FieldLabel,
@@ -15,64 +15,17 @@ import { DebianComponents, DebianReleases } from "@server/conf/apt/presets/os";
 
 import { MdbEndpoints } from "@/config/endpoints";
 
-import {
-  createDebianFormState,
-  DebianArchitectures,
-  formatDebianError,
-} from "./options";
-import { renderDebianConfiguration } from "./render";
+import { DebianArchitectures } from "./options";
+import { useDebianConfiguration } from "./useDebianConfiguration";
 
-const form = reactive(createDebianFormState());
-const output = ref<Awaited<ReturnType<typeof renderDebianConfiguration>> | null>(null);
-const errorMessage = ref("");
-let renderGeneration = 0;
+const { form, release, output, errorMessage, evaluating } =
+  useDebianConfiguration(MdbEndpoints.server);
 
 const releaseLabels: Record<string, string> = {
   "12": "oldstable",
   "13": "stable",
   "14": "testing",
 };
-
-watch(() => form.release, (version) => {
-  const defaults = createDebianFormState(version);
-  form.suites = defaults.suites;
-  form.components = defaults.components;
-  form.customSuites = "";
-  form.customComponents = "";
-});
-
-watch(
-  form,
-  async (state) => {
-    const generation = ++renderGeneration;
-    try {
-      // A plain object snapshot keeps this render independent of later edits.
-      const next = await renderDebianConfiguration(
-        { ...state },
-        MdbEndpoints.server,
-      );
-      if (generation !== renderGeneration) return;
-      output.value = next;
-      errorMessage.value = "";
-    } catch (error) {
-      if (generation !== renderGeneration) return;
-      output.value = null;
-      errorMessage.value = formatDebianError(error);
-    }
-  },
-  { deep: true, immediate: true },
-);
-
-function downloadText(content: string, filename: string) {
-  const url = URL.createObjectURL(new Blob([content], { type: "text/plain;charset=utf-8" }));
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = filename;
-  document.body.append(anchor);
-  anchor.click();
-  anchor.remove();
-  URL.revokeObjectURL(url);
-}
 </script>
 
 <template>
@@ -83,54 +36,37 @@ function downloadText(content: string, filename: string) {
     back-label="返回首页"
   >
     <div class="grid min-w-0 gap-6 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
-      <form
-        class="flex min-w-0 flex-col gap-5 self-start border border-border p-4"
+      <Form
+        class="self-start"
         action="/guide/debian"
         method="get"
-        aria-labelledby="debian-options-title"
         @submit.prevent
       >
-        <Text id="debian-options-title" variant="section">软件源选项</Text>
+        <Card title="软件源选项">
 
         <FieldSet>
           <FieldLegend>Debian 版本</FieldLegend>
-          <FieldLabel
-            v-for="release in DebianReleases"
-            :key="release.version"
-            :for="`release-${release.version}`"
-            class="debian-choice flex cursor-pointer items-center gap-2 text-xs"
-          >
-            <input
-              :id="`release-${release.version}`"
-              v-model="form.release"
-              class="size-6 shrink-0 accent-primary"
-              type="radio"
-              name="release"
+          <ChoiceGroup v-model="release" name="release">
+            <ChoiceItem
+              v-for="release in DebianReleases"
+              :key="release.version"
               :value="release.version"
-            >
-            <span>Debian {{ release.version }} / {{ release.codename }}</span>
-            <span class="text-muted-foreground">{{ releaseLabels[release.version] }}</span>
-          </FieldLabel>
+              :label="`Debian ${release.version} / ${release.codename}`"
+              :description="releaseLabels[release.version]"
+            />
+          </ChoiceGroup>
         </FieldSet>
 
         <FieldSet aria-describedby="suites-help">
           <FieldLegend>Archive suites</FieldLegend>
-          <FieldLabel
-            v-for="suite in DebianReleases.find((release) => release.version === form.release)?.suites ?? []"
-            :key="suite"
-            :for="`suite-${suite}`"
-            class="debian-choice flex cursor-pointer items-center gap-2 text-xs"
-          >
-            <input
-              :id="`suite-${suite}`"
-              v-model="form.suites"
-              class="size-6 shrink-0 accent-primary"
-              type="checkbox"
-              name="suites"
+          <ChoiceGroup v-model="form.suites" multiple name="suites">
+            <ChoiceItem
+              v-for="suite in DebianReleases.find((release) => release.version === form.release)?.suites ?? []"
+              :key="suite"
               :value="suite"
-            >
-            <span class="font-mono">{{ suite }}</span>
-          </FieldLabel>
+              :label="suite"
+            />
+          </ChoiceGroup>
           <FieldDescription id="suites-help">
             只覆盖 archive stanza；security suite 始终保持固定。
           </FieldDescription>
@@ -151,22 +87,14 @@ function downloadText(content: string, filename: string) {
 
         <FieldSet>
           <FieldLegend>Components</FieldLegend>
-          <FieldLabel
-            v-for="component in DebianComponents"
-            :key="component"
-            :for="`component-${component}`"
-            class="debian-choice flex cursor-pointer items-center gap-2 text-xs"
-          >
-            <input
-              :id="`component-${component}`"
-              v-model="form.components"
-              class="size-6 shrink-0 accent-primary"
-              type="checkbox"
-              name="components"
+          <ChoiceGroup v-model="form.components" multiple name="components">
+            <ChoiceItem
+              v-for="component in DebianComponents"
+              :key="component"
               :value="component"
-            >
-            <span class="font-mono">{{ component }}</span>
-          </FieldLabel>
+              :label="component"
+            />
+          </ChoiceGroup>
           <div class="mt-1 flex flex-col gap-1">
             <FieldLabel for="custom-components" class="text-xs">额外 components（逗号分隔）</FieldLabel>
             <Input
@@ -185,24 +113,14 @@ function downloadText(content: string, filename: string) {
           <FieldDescription id="architectures-help">
             不选择时省略该字段，由 APT 使用系统原生架构。
           </FieldDescription>
-          <div class="grid grid-cols-2 gap-x-3">
-            <FieldLabel
+          <ChoiceGroup v-model="form.architectures" multiple name="architectures">
+            <ChoiceItem
               v-for="architecture in DebianArchitectures"
               :key="architecture"
-              :for="`architecture-${architecture}`"
-              class="debian-choice flex cursor-pointer items-center gap-2 text-xs"
-            >
-              <input
-                :id="`architecture-${architecture}`"
-                v-model="form.architectures"
-                class="size-6 shrink-0 accent-primary"
-                type="checkbox"
-                name="architectures"
-                :value="architecture"
-              >
-              <span class="font-mono">{{ architecture }}</span>
-            </FieldLabel>
-          </div>
+              :value="architecture"
+              :label="architecture"
+            />
+          </ChoiceGroup>
           <div class="mt-1 flex flex-col gap-1">
             <FieldLabel for="custom-architectures" class="text-xs">额外 architectures（逗号分隔）</FieldLabel>
             <Input
@@ -218,41 +136,20 @@ function downloadText(content: string, filename: string) {
 
         <FieldSet>
           <FieldLegend>协议</FieldLegend>
-          <div class="flex gap-4">
-            <FieldLabel for="protocol-https" class="debian-choice flex cursor-pointer items-center gap-2 text-xs">
-              <input
-                id="protocol-https"
-                v-model="form.protocol"
-                class="size-6 shrink-0 accent-primary"
-                type="radio"
-                name="protocol"
-                value="https"
-              >
-              HTTPS
-            </FieldLabel>
-            <FieldLabel for="protocol-http" class="debian-choice flex cursor-pointer items-center gap-2 text-xs">
-              <input
-                id="protocol-http"
-                v-model="form.protocol"
-                class="size-6 shrink-0 accent-primary"
-                type="radio"
-                name="protocol"
-                value="http"
-              >
-              HTTP
-            </FieldLabel>
-          </div>
+          <ChoiceGroup v-model="form.protocol" name="protocol">
+            <ChoiceItem value="https" label="HTTPS" />
+            <ChoiceItem value="http" label="HTTP" />
+          </ChoiceGroup>
         </FieldSet>
-      </form>
+        </Card>
+      </Form>
 
-      <section class="flex min-w-0 flex-col gap-4" aria-labelledby="debian-output-title">
-        <div>
-          <Text id="debian-output-title" variant="section">生成结果</Text>
-          <Text variant="muted" class="mt-1">
-            配置在本地生成，没有请求 APT conf 接口。安装脚本需要 root 权限，并使用系统已有的
-            <Text variant="inlineCode">debian-archive-keyring.gpg</Text>。
-          </Text>
-        </div>
+      <Card class="self-start" role="region" :aria-busy="evaluating">
+        <template #title>生成结果</template>
+        <template #description>
+          配置在本地生成，没有请求 APT conf 接口。安装脚本需要 root 权限，并使用系统已有的
+          <Text variant="inlineCode">debian-archive-keyring.gpg</Text>。
+        </template>
 
         <Notice v-if="errorMessage" tone="error" title="无法生成配置">
           {{ errorMessage }}
@@ -260,37 +157,20 @@ function downloadText(content: string, filename: string) {
 
         <template v-if="output">
           <div class="flex min-w-0 flex-col gap-2">
-            <div class="flex items-center justify-between gap-3">
-              <Text variant="subsection">deb822 配置</Text>
-              <Button
-                type="button"
-                variant="secondary"
-                size="sm"
-                @click="downloadText(output.source, output.filename)"
-              >
-                下载 .sources
-              </Button>
-            </div>
+            <Text variant="subsection">deb822 配置</Text>
             <CodeBlock
               :value="output.source"
-              :label="output.filename"
               :copy-label="`复制 ${output.filename}`"
+              download
+              :download-filename="output.filename"
+              :download-label="`下载 ${output.filename}`"
+              download-show-filename
               max-height="20rem"
             />
           </div>
 
           <div class="flex min-w-0 flex-col gap-2">
-            <div class="flex items-center justify-between gap-3">
-              <Text variant="subsection">Bash 安装脚本</Text>
-              <Button
-                type="button"
-                variant="secondary"
-                size="sm"
-                @click="downloadText(output.script, output.filename.replace('.sources', '.sh'))"
-              >
-                下载脚本
-              </Button>
-            </div>
+            <Text variant="subsection">Bash 安装脚本</Text>
             <CodeBlock
               :value="output.script"
               label="以 root 身份执行；不会自动运行 apt update"
@@ -299,13 +179,7 @@ function downloadText(content: string, filename: string) {
             />
           </div>
         </template>
-      </section>
+      </Card>
     </div>
   </PageDetail>
 </template>
-
-<style scoped>
-.debian-choice {
-  min-height: 24px;
-}
-</style>

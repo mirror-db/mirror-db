@@ -12,14 +12,10 @@ const browserInlineKey: AptKeyLoader = async (name) => {
   throw new Error(`Inline APT key is unavailable in the browser: ${name}`);
 };
 
-export const debianSourceFilename = (codename: string) =>
-  `debian-${codename}.sources`;
+export const debianSourceFilename = () => "debian.sources";
 
-export function createDebianInstallScript(
-  source: string,
-  codename: string,
-): string {
-  const filename = debianSourceFilename(codename);
+export function createDebianInstallScript(source: string): string {
+  const filename = debianSourceFilename();
   return `install -m 0644 /dev/stdin /etc/apt/sources.list.d/${filename} <<'EOF'\n${source}EOF\n`;
 }
 
@@ -39,7 +35,7 @@ export async function renderDebianConfiguration(
   });
   return {
     source,
-    filename: debianSourceFilename(release.codename),
-    script: createDebianInstallScript(source, release.codename),
+    filename: debianSourceFilename(),
+    script: createDebianInstallScript(source),
   };
 }
