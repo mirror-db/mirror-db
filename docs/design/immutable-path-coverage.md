@@ -1,8 +1,10 @@
 # Relay 静态 immutable 覆盖调研
 
-调研日期 2026-11-27。对象是 Worker 下发的 manifest policy 中
-`rules.immutable`（见 [relay-policy.md](relay-policy.md)、
-[ADR 0015](../../docs/adr/0015-immutable-policy-rule.md)），不是 relay 的响应侧
+调研日期 2026-11-27。本文保留该日期的审计证据，不代表之后的实时状态；当前
+policy 清单以 [`server/relay-policy.ts`](../../server/relay-policy.ts) 与
+[`server/api/mirror-manifest.test.ts`](../../server/api/mirror-manifest.test.ts)
+为权威。调研对象是 Worker 下发的 manifest policy 中 `rules.immutable`（设计决策见
+[ADR 0015](../adr/0015-immutable-policy-rule.md)），不是 relay 的响应侧
 `X-MDB-Relay: immutable`。本文记录 40 个 mirror 的逐项覆盖、证据、外部路径与
 mount-relative 路径的对应关系，以及明确不声明的情况。
 
@@ -19,7 +21,7 @@ mount-relative 路径的对应关系，以及明确不声明的情况。
 - 所有 `match.path_pattern` 与 `rules.immutable` 都匹配 **mount-relative
   escaped path**：Worker/relay 已去掉 `/npm`、`/pypi`、`/debian` 等 mount
   前缀。外部 URL 不能直接抄进 RE2。
-- 当前共 14 条 policy：11 条声明 `immutable`（2 条内容寻址、9 条发布契约），
+- 调研时共 14 条 policy：11 条声明 `immutable`（2 条内容寻址、9 条发布契约），
   3 条只做 transport。所有 immutable 规则排在 transport 规则之前，后续
   `large-artifacts` 等规则仍可按字段合并追加 `speed`。
 
@@ -37,7 +39,7 @@ mount-relative 路径的对应关系，以及明确不声明的情况。
 “M”与“U”都不是“已证明会变”，区别只在是否已观察到移动语义。B 类也不代表
 永久承诺，只代表当前上游发布契约；契约变化要重新调研。
 
-## 当前 policy 清单（14）
+## 调研时 policy 清单（14）
 
 顺序即 manifest 求值顺序。前 11 条只声明 `immutable`，后 3 条只声明
 transport。
@@ -334,5 +336,5 @@ manifest 内容的校验器（D），不是任何 URL 的 immutable 声明。
 
 `rules.immutable` 是较早的严格 relay 会拒绝的未知键，因此仍须先升级 relay，
 再发布包含本文 9 条新规则的 Worker manifest。该约束来自
-[ADR 0015](../../docs/adr/0015-immutable-policy-rule.md)，与本次覆盖扩展无关
+[ADR 0015](../adr/0015-immutable-policy-rule.md)，与本次覆盖扩展无关
 但同样适用。

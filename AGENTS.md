@@ -721,6 +721,8 @@ reaching upstreams directly. Mounted in [server/index.ts](server/index.ts) via
   Worker-owned APT index, 0014 demand-driven prefetch, 0015 the `immutable`
   policy field, 0016 the immutable active cache). A rejected ADR keeps the
   reasoning so it is not re-proposed from scratch.
+- [docs/design/](docs/design/) — design and audit references for immutable path
+  coverage and the relay telemetry contract.
 - [TODO.md](TODO.md) — reviewed-but-open items (dead upstreams, a passthrough
   that needs a token, the 48 MB PyPI index) with the evidence that produced
   them.
@@ -1534,7 +1536,7 @@ the build carries one).
   is silent. A telemetry failure never changes a response.
 - **Contract and scope.** The 17-instrument family list, labels, units and bucket
   sets live in [ADR 0020](docs/adr/0020-relay-telemetry.md) and
-  [Relay 遥测](brainstorm/features/relay-telemetry.md); the exported Prometheus
+  [Relay 遥测](docs/design/relay-telemetry.md); the exported Prometheus
   names are pinned by tests, not only the OTel constants. OTLP, tracing,
   Go/process collectors and external storage/dashboards are out of scope.
 

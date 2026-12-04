@@ -699,7 +699,7 @@ including the APT and PyPI index refreshes, are unaffected.
 M4 exposes the relay's own metrics on the existing HTTPS listener. The contract
 (family list, labels, units, buckets) is frozen in
 [ADR 0020](../../docs/adr/0020-relay-telemetry.md) and
-[Relay 遥测](../../brainstorm/features/relay-telemetry.md).
+[Relay 遥测](../../docs/design/relay-telemetry.md).
 
 - **Endpoint:** `GET|HEAD https://<relay>/.mirror-relay/metrics`, Prometheus text
   from a dedicated OpenTelemetry `MeterProvider` and private registry. The global

@@ -153,4 +153,4 @@ Resource 与 exporter 元数据：
 
 ## 状态
 
-已完成（2026-12-01；代码与测试落地，未部署验证）。决策见 [ADR 0020](../../docs/adr/0020-relay-telemetry.md)。
+已完成（2026-12-01；代码与测试落地，未部署验证）。决策见 [ADR 0020](../adr/0020-relay-telemetry.md)。

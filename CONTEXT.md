@@ -202,7 +202,7 @@ response header or a checksum inside a body can prove integrity of one transfer,
 but never establishes that the address is immutable, so it is recorded as
 research evidence and not turned into coverage. The audit of all mirrors and
 their external-versus-mount-relative paths is maintained in
-[relay-immutable-coverage.md](brainstorm/features/relay-immutable-coverage.md).
+[immutable-path-coverage.md](docs/design/immutable-path-coverage.md).
 
 ### Traffic policy
 

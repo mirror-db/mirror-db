@@ -95,7 +95,7 @@ meter scope, so a scope label only multiplies series. `target_info` stays becaus
 it is the standard join key from a series to the service that emitted it, and the
 build version is the one per-binary dimension worth keeping. The exhaustive name
 table, label vocabularies and bucket sets live in
-[Relay 遥测](../brainstorm/features/relay-telemetry.md).
+[Relay 遥测](../design/relay-telemetry.md).
 
 ### 4. Fixed label vocabularies, bounded by design
 
