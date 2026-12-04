@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import BashCodeBlock from "@/components/BashCodeBlock.vue";
 import { Form } from "@/components/acrux-ui/actions";
 import { Text } from "@/components/acrux-ui/base";
-import { Card, CodeBlock, Notice } from "@/components/acrux-ui/display";
+import { Card, Notice } from "@/components/acrux-ui/display";
 import { ChoiceGroup, ChoiceItem } from "@/components/acrux-ui/fields";
 import { PageDetail } from "@/components/acrux-ui/page";
 import {
@@ -82,7 +83,7 @@ const { form, script, errorMessage, evaluating } = useDockerScript(MdbEndpoints)
           {{ errorMessage }}
         </Notice>
 
-        <CodeBlock
+        <BashCodeBlock
           v-if="script"
           :value="script"
           label="以 root 身份执行；会更新 APT 索引并安装所选软件包"

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from "vue";
+import BashCodeBlock from "@/components/BashCodeBlock.vue";
 import { Form } from "@/components/acrux-ui/actions";
 import { Text } from "@/components/acrux-ui/base";
 import { Card, CodeBlock, Notice } from "@/components/acrux-ui/display";
@@ -176,7 +177,7 @@ const customSuitePlaceholder = computed(() =>
 
           <div class="flex min-w-0 flex-col gap-2">
             <Text variant="subsection">Bash 安装脚本</Text>
-            <CodeBlock
+            <BashCodeBlock
               :value="output.script"
               label="以 root 身份执行；不会自动运行 apt update"
               :copy-label="`复制 ${definition.name} 安装脚本`"
