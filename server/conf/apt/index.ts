@@ -14,6 +14,7 @@ import { Hono } from "hono";
 import { relayInfo } from "@server/relay";
 
 import { aptPresetRegistry } from "./presets";
+import { loadInlineKey } from "./keys";
 import { APT_SOURCE_SUFFIX, aptSourcePath } from "./registry";
 import { AptSourceError, renderAptSource } from "./sources";
 import { AptQueryError } from "./params";
@@ -94,6 +95,7 @@ apt.get("/:file", async (c) => {
     const body = await renderAptSource(entry, {
       origin,
       query: new URL(c.req.url).searchParams,
+      inlineKey: loadInlineKey,
     });
     return c.body(body, 200, {
       // The exact media type `.sources` consumers expect; no charset guessing.

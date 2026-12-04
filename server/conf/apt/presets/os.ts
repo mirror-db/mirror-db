@@ -15,11 +15,11 @@ import type { AptPreset, AptRenderContext } from "../types";
 const DebianKeyring = "/usr/share/keyrings/debian-archive-keyring.gpg";
 const UbuntuKeyring = "/usr/share/keyrings/ubuntu-archive-keyring.gpg";
 
-const DebianComponents = ["main", "contrib", "non-free", "non-free-firmware"];
+export const DebianComponents = ["main", "contrib", "non-free", "non-free-firmware"];
 const UbuntuComponents = ["main", "restricted", "universe", "multiverse"];
 
 /** Debian archive releases, with the suite set each one publishes. */
-const DebianReleases = [
+export const DebianReleases = [
   {
     version: "12",
     codename: "bookworm",

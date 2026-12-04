@@ -30,7 +30,8 @@ this context instead of stripping their own prefix again.
   normalised first: a request without a valid `X-MDB-Relay-Host` loses any
   `X-MDB-Relay` request header, so a direct client cannot inject response
   control. Everything else is a static asset or a **real 404** — the SPA
-  shell is only served for `/` and `/about` (the routes `src/router/` owns).
+  shell is only served for `/`, `/about` and `/guide/debian` (the routes
+  `src/router/` owns).
   An unknown first segment must never fall through to the SPA: a 404 page
   ([server/not-found.ts](server/not-found.ts)) answers in two flavours —
   HTML + countdown redirect home for a browser, plain text + the mount list for
@@ -65,6 +66,11 @@ this context instead of stripping their own prefix again.
   changed by a main-source `suites` override. Debian and Ubuntu use their installed
   archive keyrings; other presets inline the same armored block as
   `/keys/apt/<name>/in-sources`. All URIs use `relayInfo().origin`.
+  `renderAptSource` requires its inline-key loader to be injected: the Hono
+  handler supplies `loadInlineKey`, while the Debian guide at `/guide/debian`
+  supplies a browser-local refusal. This keeps the preset/query/render modules
+  client-safe and OpenPGP/Worker key code out of the SPA. The guide uses the
+  same registry and renderer directly; it never calls `/conf/apt`.
   `/conf/apt/` lists registered paths as JSON, or a linked `<pre>` list for browser
   user agents. See [ADR 0010](docs/adr/0010-explicit-apt-source-presets.md).
 - [server/keys/index.ts](server/keys/index.ts) — Hono app at `/keys/` on the

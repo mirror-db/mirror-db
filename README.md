@@ -1,42 +1,28 @@
 # mirror-db
 
-This template should help get you started developing with Vue 3 in Vite.
+Multi-registry OCI and package mirror on Cloudflare Workers, with a Vue SPA for client configuration tools.
 
-## Recommended IDE Setup
+## Frontend development
 
-[VS Code](https://code.visualstudio.com/) + [Vue (Official)](https://marketplace.visualstudio.com/items?itemName=Vue.volar) (and disable Vetur).
+The SPA uses source-only Acrux packages linked from a sibling checkout:
 
-## Recommended Browser Setup
-
-- Chromium-based browsers (Chrome, Edge, Brave, etc.):
-  - [Vue.js devtools](https://chromewebstore.google.com/detail/vuejs-devtools/nhdogjmejiglipccpnnnanhbledajbpd)
-  - [Turn on Custom Object Formatter in Chrome DevTools](http://bit.ly/object-formatters)
-- Firefox:
-  - [Vue.js devtools](https://addons.mozilla.org/en-US/firefox/addon/vue-js-devtools/)
-  - [Turn on Custom Object Formatter in Firefox DevTools](https://fxdx.dev/firefox-devtools-custom-object-formatters/)
-
-## Type Support for `.vue` Imports in TS
-
-TypeScript cannot handle type information for `.vue` imports by default, so we replace the `tsc` CLI with `vue-tsc` for type checking. In editors, we need [Volar](https://marketplace.visualstudio.com/items?itemName=Vue.volar) to make the TypeScript language service aware of `.vue` types.
-
-## Customize configuration
-
-See [Vite Configuration Reference](https://vite.dev/config/).
-
-## Project Setup
-
-```sh
-pnpm install
+```text
+github.com/
+  mirror-db/mirror-db/
+  geektr-cloud/arcux/
 ```
 
-### Compile and Hot-Reload for Development
+Run `pnpm install` in both checkouts. The local `link:` dependencies in `package.json` intentionally require this layout; they are not standalone npm releases.
 
 ```sh
 pnpm dev
-```
-
-### Type-Check, Compile and Minify for Production
-
-```sh
+pnpm test
+pnpm type-check
 pnpm build
 ```
+
+The SPA owns `/`, `/about` and `/guide/debian`. Other unknown paths remain real 404 responses, and paths such as `/debian` belong to their mirrors.
+
+## Debian source generator
+
+`/guide/debian` reuses the APT preset registry, query parser and deb822 renderer from `server/conf/apt/` directly in the browser. It does not call `/conf/apt`. The HTTP handler injects the real inline-key loader; the browser module supplies its own loader so Worker and OpenPGP key code stay outside the client bundle.

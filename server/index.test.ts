@@ -158,10 +158,18 @@ describe("front door — unknown paths", () => {
 
   it("serves the SPA shell only on routes the client app owns", async () => {
     const worker = await loadWorker();
-    for (const path of ["/", "/about"]) {
+    for (const path of ["/", "/about", "/guide/debian"]) {
       const res = await worker.fetch(req(path, { accept: "text/html" }));
       expect(res.status).toBe(200);
       expect(await res.text()).toContain("<title>app</title>");
+    }
+  });
+
+  it("keeps unknown guide paths as real 404s", async () => {
+    const worker = await loadWorker();
+    for (const path of ["/guide", "/guide/", "/guide/unknown"]) {
+      const res = await worker.fetch(req(path, { accept: "text/html" }));
+      expect(res.status).toBe(404);
     }
   });
 

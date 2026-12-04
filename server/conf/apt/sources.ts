@@ -6,7 +6,6 @@
  * silently fix up.
  */
 
-import { loadInlineKey } from "./keys";
 import { parseAptQuery } from "./params";
 import { renderAptSources } from "./render";
 import type {
@@ -28,8 +27,10 @@ export interface AptSourceOptions {
   /** Relay-aware origin, without a trailing slash. */
   origin: string;
   query: URLSearchParams;
-  /** Defaults to the real key proxy; tests inject a stub. */
-  inlineKey?: AptKeyLoader;
+  /** Caller-provided key loader. The HTTP layer supplies the real key proxy;
+   * browser callers must inject their own policy so this module stays free of
+   * Worker/OpenPGP imports. Debian and Ubuntu never invoke it. */
+  inlineKey: AptKeyLoader;
 }
 
 /**
@@ -55,7 +56,7 @@ export async function renderAptSource(
       overrides.protocol ?? "https",
     ),
     overrides,
-    inlineKey: options.inlineKey ?? loadInlineKey,
+    inlineKey: options.inlineKey,
   });
 
   return renderAptSources(stanzas);

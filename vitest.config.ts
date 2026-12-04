@@ -15,7 +15,7 @@ export default defineConfig({
         test: {
           name: "node",
           environment: "node",
-          include: ["server/**/*.test.ts"],
+          include: ["server/**/*.test.ts", "src/**/*.test.ts"],
           exclude: [
             "server/**/*.e2e.test.ts",
             "server/**/*.workers.test.ts",
@@ -28,6 +28,7 @@ export default defineConfig({
               new URL("./server/test-stubs/cloudflare-workers.ts", import.meta.url),
             ),
             "@server": fileURLToPath(new URL("./server", import.meta.url)),
+            "@": fileURLToPath(new URL("./src", import.meta.url)),
           },
         },
       },
