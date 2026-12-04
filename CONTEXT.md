@@ -259,7 +259,45 @@ variant of its own.
 Relay operational measurements emitted through OpenTelemetry. Metrics aggregate
 cache outcomes, traffic, storage and prefetch activity without identifying an
 individual URL, digest, variant or client. Foreground mirror traffic and
-background work such as prefetch are separate measurement sources.
+background work such as prefetch are separate measurement sources, and a
+measurement never changes how a request is served.
+
+### Telemetry endpoint
+
+The address at which a relay exposes its **telemetry**, on the existing listener
+under a credential of its own. It is neither a **mirror** nor a **mount switch**:
+it carries no upstream content, appears in no manifest, and its own traffic is
+not mirror traffic.
+
+### Request outcome
+
+The relay's classification of one client request that resolved to a **mirror**:
+how its bytes were produced and, for a request answered from upstream, whether
+the body reached storage. It is a closed vocabulary, because readers compare its
+values, and it describes the client-visible result rather than every internal
+step. Every request that resolved to a mirror is counted, whatever its method; a
+request that never consulted the cache — **passthrough**, a relay with no content
+store, or a method the cache does not serve — is `bypass`.
+
+### Cache fallback
+
+One event in which the relay could have answered from local state but answered
+from upstream instead, reported with the fixed reason it could not. It is
+counted per event, not per request: one request can fall back more than once for
+different reasons. A deliberate decision not to consult the cache —
+**passthrough**, a client's own `no-store` — is not a fallback.
+
+### Prefetch run
+
+One background refresh attempt made on behalf of a **prefetch lease**, labelled
+by the task it performs and by its result. It is background work: its bytes are
+not client traffic and it produces no **request outcome**.
+
+### Prefetch refusal
+
+A demand that could not become a **prefetch lease** because the relay's lease
+capacity is exhausted. Nothing was attempted upstream, so it is not a
+**prefetch run**.
 
 ### Direct request
 

@@ -16,6 +16,7 @@ import (
 	httpadapter "github.com/geektr-cloud/go-tiered-cache/adapters/http"
 	"github.com/mirror-db/mirror-db/tools/relay/activecache"
 	"github.com/mirror-db/mirror-db/tools/relay/hashstore"
+	"github.com/mirror-db/mirror-db/tools/relay/telemetry"
 )
 
 // Immutable active path (M4).
@@ -90,10 +91,17 @@ func (s *Server) serveImmutableActive(w http.ResponseWriter, r *http.Request, ke
 		return false
 	}
 
+	rt := requestTelemetryFrom(r.Context())
 	activeKey, _, digestHex := activeKeyFor(key, path, digest)
 	entry, created, err := s.active.Acquire(r.Context(), activeKey)
 	if err != nil {
 		logActiveFallback("acquire", activeKey, err)
+		// A cancelled request is not an assembly failure: the client left while it
+		// was waiting for someone else's assembly, and nothing about the cache can
+		// be inferred from that.
+		if r.Context().Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			rt.fallback(activeAdmissionReason(err))
+		}
 		return false
 	}
 	defer entry.Release()
@@ -108,16 +116,38 @@ func (s *Server) serveImmutableActive(w http.ResponseWriter, r *http.Request, ke
 		}
 		// A policy digest is the pre-request fact and wins over anything the
 		// response declares; only a pattern without a digest lets the response
-		// supply the Adopt expectation.
+		// supply the Adopt expectation. This is the request's first MISS, so its
+		// storage half is decided by the publication task.
 		return s.seedImmutableActive(w, r, key, path, entry, digestHex == "")
 	}
 
 	meta, ok := entry.Metadata().(activeMetadata)
 	if !ok {
 		log.Printf("relay active: entry %q has no metadata", activeKey)
+		rt.fallback(telemetry.ReasonActiveFailed)
 		return false
 	}
-	return s.deliverImmutableActive(w, r, key, path, entry, meta)
+	// Another request already owns this assembly: serving it is a local answer
+	// even though the bytes were fetched by someone else.
+	rt.setOutcome(telemetry.OutcomeHit)
+	if s.deliverImmutableActive(w, r, key, path, entry, meta, false) {
+		return true
+	}
+	rt.setOutcome(telemetry.OutcomeMissUnstored)
+	return false
+}
+
+// activeAdmissionReason separates a refusal the segment is designed to make
+// (full, low on water, closed) from an unexpected failure.
+func activeAdmissionReason(err error) telemetry.Reason {
+	switch {
+	case errors.Is(err, activecache.ErrCapacity),
+		errors.Is(err, activecache.ErrLowDiskSpace),
+		errors.Is(err, activecache.ErrClosed):
+		return telemetry.ReasonActiveRefused
+	default:
+		return telemetry.ReasonActiveFailed
+	}
 }
 
 type activeSeedOutcome int
@@ -193,6 +223,7 @@ func (s *Server) seedImmutableActive(w http.ResponseWriter, r *http.Request, key
 // pattern captured one.
 func (s *Server) startActiveFromResponse(r *http.Request, key string, entry *activecache.Entry, resp *http.Response, seedRange string, useResponseDigest bool) (activeMetadata, activeSeedOutcome) {
 	directives := RelayDirectivesFromHeader(resp.Header)
+	rt := requestTelemetryFrom(r.Context())
 
 	if err := immutableActiveStorable(resp, directives); err != nil {
 		entry.Fail(err)
@@ -202,9 +233,14 @@ func (s *Server) startActiveFromResponse(r *http.Request, key string, entry *act
 		// original request must be evaluated by the ordinary chain.
 		if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && rangeHasMultipleIntervals(r.Header.Get("Range")) {
 			_ = resp.Body.Close()
+			rt.fallback(telemetry.ReasonActiveRefused)
 			return activeMetadata{}, activeSeedFallback
 		}
 		logActiveSeedFallback(key, resp.StatusCode, err)
+		// A response the ordinary chain refuses just as well (no-store, private,
+		// Vary, an undecodable coding, Content-Range, an upstream 4xx/5xx) is an
+		// ordinary miss, not a cache fall back. Only the assembly's own
+		// admission limits below are counted.
 		return activeMetadata{}, activeSeedOrdinary
 	}
 
@@ -213,6 +249,7 @@ func (s *Server) startActiveFromResponse(r *http.Request, key string, entry *act
 		// it is an ordinary cacheable 200: the normal chain delivers and stores
 		// it, while the entry is not a byte-addressed assembly.
 		entry.Fail(errors.New("200 response to a ranged request"))
+		rt.fallback(telemetry.ReasonActiveRefused)
 		return activeMetadata{}, activeSeedOrdinary
 	}
 
@@ -221,18 +258,21 @@ func (s *Server) startActiveFromResponse(r *http.Request, key string, entry *act
 		// A 206 with "Content-Range: bytes a-b/*" states no object extent, so the
 		// assembly could never publish and a later Range could not be bounded.
 		entry.Fail(errors.New("206 without a total size"))
+		rt.fallback(telemetry.ReasonActiveRefused)
 		return activeMetadata{}, activeSeedOrdinary
 	}
 	if size <= 0 {
 		// An unknown length cannot be reserved up front, and a zero-length body
 		// has nothing to assemble. The ordinary chain delivers it.
 		entry.Fail(errors.New("unknown or zero-length immutable object"))
+		rt.fallback(telemetry.ReasonActiveRefused)
 		return activeMetadata{}, activeSeedOrdinary
 	}
 	if budget := s.hashStore.Stats().Capacity; budget > 0 && size > budget {
 		// Adopt would reject this body; admitting it would only hold an upstream
 		// response and a scratch file for nothing.
 		entry.Fail(fmt.Errorf("body of %d bytes exceeds the %d-byte store budget", size, budget))
+		rt.fallback(telemetry.ReasonActiveRefused)
 		return activeMetadata{}, activeSeedOrdinary
 	}
 
@@ -297,14 +337,22 @@ func (s *Server) startActiveFromResponse(r *http.Request, key string, entry *act
 			policy:   policyDecisionFromContext(r.Context()),
 			first200: resp.StatusCode == http.StatusOK,
 			size:     size,
+			mirror:   requestTelemetryFrom(r.Context()).mirrorName(),
 		}, nil
 	})
 	if err != nil {
+		// Admission refusals (capacity, water mark, closed) are the segment's
+		// designed answer; anything else is an assembly failure. The adapter only
+		// runs after admission, so builderCalled means the response could not be
+		// turned into an assembly source.
+		reason := activeAdmissionReason(err)
 		if builderCalled {
 			log.Printf("relay active: start entry %q: %v", key, err)
+			rt.fallback(reason)
 			return activeMetadata{}, activeSeedFallback
 		}
 		logActiveFallback("init", key, err)
+		rt.fallback(reason)
 		return activeMetadata{}, activeSeedOrdinary
 	}
 	return meta, activeSeedUseEntry
@@ -395,26 +443,32 @@ const (
 func (s *Server) seedResponseActive(w http.ResponseWriter, r *http.Request, key string, resp *http.Response, directives RelayDirectives) (responseSeedOutcome, bool) {
 	// The response digest is an expectation only: the entry keeps the URL key
 	// the response arrived under, so a response can never re-point a cache key.
+	rt := requestTelemetryFrom(r.Context())
 	entry, created, err := s.active.Acquire(r.Context(), key)
 	if err != nil {
 		logActiveFallback("response-acquire", key, err)
+		rt.fallback(activeAdmissionReason(err))
 		return responseSeedOrdinary, false
 	}
 	defer entry.Release()
 	if !created {
 		// Another request already owns this URL key. This body is in hand, so it
 		// goes to the ordinary chain rather than into someone else's assembly;
-		// the existing entry is left untouched.
+		// the existing entry is left untouched. Nothing was refused: the request
+		// simply arrives while an assembly for the same URL is running.
 		return responseSeedOrdinary, false
 	}
 
 	meta, outcome := s.startActiveFromResponse(r, key, entry, resp, "", true)
 	switch outcome {
 	case activeSeedUseEntry:
-		if s.deliverImmutableActive(w, r, key, "", entry, meta) {
+		// This response is the first MISS of the assembly, so its storage half
+		// is settled by publication.
+		if s.deliverImmutableActive(w, r, key, "", entry, meta, true) {
 			return responseSeedConsumed, true
 		}
 		log.Printf("relay active: response seed %q could not be delivered", key)
+		rt.setOutcome(telemetry.OutcomeError)
 		http.Error(w, "upstream error", http.StatusBadGateway)
 		return responseSeedConsumed, true
 	case activeSeedOrdinary:
@@ -423,6 +477,7 @@ func (s *Server) seedResponseActive(w http.ResponseWriter, r *http.Request, key 
 		// The body was handed to an adapter that could not start, so it cannot be
 		// delivered here. Nothing has been written to the client yet.
 		log.Printf("relay active: response seed %q left no deliverable body", key)
+		rt.setOutcome(telemetry.OutcomeError)
 		http.Error(w, "upstream error", http.StatusBadGateway)
 		return responseSeedConsumed, true
 	}
@@ -468,7 +523,9 @@ func rangeHasMultipleIntervals(value string) bool {
 
 // immutableActiveStorable applies the response-side prohibitions. They are the
 // same facts the ordinary chain checks, plus the identity and Content-Range
-// requirements of a byte-addressed assembly cache.
+// requirements of a byte-addressed assembly cache. None of them is an active
+// admission decision: the ordinary chain refuses exactly the same responses, so
+// they are ordinary misses and never a cache fall back.
 func immutableActiveStorable(resp *http.Response, directives RelayDirectives) error {
 	if resp.Body == nil {
 		return errors.New("no body")
@@ -646,6 +703,10 @@ type activeSource struct {
 	policy   policyDecision
 	first200 bool
 	size     int64
+	// mirror labels the upstream bytes of every section this source reads. It is
+	// the mount of the request that seeded the assembly: the tiered core calls
+	// back with its own context, so the per-seed identity is what can be stated.
+	mirror string
 
 	mu       sync.Mutex
 	tookBody bool
@@ -656,6 +717,10 @@ var _ io.Closer = (*activeSource)(nil)
 
 func (s *activeSource) ReadSection(ctx context.Context, offset, size int64, extents chan<- tiered.Extent) (io.ReadCloser, error) {
 	ctx = withPolicyDecision(ctx, s.policy)
+	// Hole fills and range reads are real upstream transfers made by the cache
+	// chain, so they carry the cache source even though the reader that needed
+	// them is not the seeding request.
+	ctx = telemetry.WithUpstreamSource(ctx, telemetry.SourceCache, s.mirror)
 
 	var (
 		reader  io.ReadCloser
@@ -886,11 +951,17 @@ func (s activeRepresentationSource) openSection(ctx context.Context, offset, len
 // semantics come from deliverRepresentation; this function owns only the
 // active tier's body acquisition, its failure classification and its
 // publication follow-up.
-func (s *Server) deliverImmutableActive(w http.ResponseWriter, r *http.Request, key, path string, entry *activecache.Entry, meta activeMetadata) bool {
+//
+// firstMiss says this request seeded the assembly, so its storage verdict is
+// decided by publication and reported from the detached waiter. A reader of an
+// assembly someone else seeded has already been accounted as a local hit and
+// never waits for a store it did not fill.
+func (s *Server) deliverImmutableActive(w http.ResponseWriter, r *http.Request, key, path string, entry *activecache.Entry, meta activeMetadata, firstMiss bool) bool {
 	if r.Method != http.MethodGet {
 		return false
 	}
 
+	rt := requestTelemetryFrom(r.Context())
 	res := deliverRepresentation(w, r, representation{
 		validators:      meta.headers,
 		header:          representationHeaders(meta.headers, meta.storedAt, s.currentTime()),
@@ -912,6 +983,27 @@ func (s *Server) deliverImmutableActive(w http.ResponseWriter, r *http.Request, 
 				failActiveDelivery(entry, res.ReadErr)
 			}
 		}
+		var (
+			verdict   func(bool)
+			handedOff bool
+		)
+		if firstMiss {
+			// A detached task owns the storage half from here on. Declaring it
+			// before the handler returns is what keeps HandlerDone from writing
+			// the pessimistic verdict early; the task settles the record either
+			// way, before or after that point.
+			rt.expectStorage()
+			verdict = rt.finishStorage
+			// One guaranteed negative verdict. Whatever path leaves this function
+			// before the conclusion is handed over — a panic in the flush, an
+			// unexpected return — still settles the request exactly once, and
+			// finishStorage is idempotent, so a later real verdict wins.
+			defer func() {
+				if !handedOff {
+					rt.finishStorage(false)
+				}
+			}()
+		}
 		if res.BodyComplete {
 			// The client has every byte. Flush what the writer buffered and
 			// return: publication and the URL variant are finished by a detached
@@ -919,18 +1011,34 @@ func (s *Server) deliverImmutableActive(w http.ResponseWriter, r *http.Request, 
 			_ = http.NewResponseController(w).Flush()
 			switch {
 			case res.WholeRepresentation:
-				s.commitActiveAfterDelivery(key, entry, meta, true)
+				handedOff = true
+				s.commitActiveAfterDelivery(key, entry, meta, true, verdict)
 			case res.Multipart:
 				// A partial union never publishes, but the entry may already
 				// have been published by another reader.
-				s.commitActiveAfterDelivery(key, entry, meta, false)
+				handedOff = true
+				s.commitActiveAfterDelivery(key, entry, meta, false, verdict)
+			default:
+				// A complete delivery of one partial interval: this request
+				// stored nothing.
+				if verdict != nil {
+					handedOff = true
+					verdict(false)
+				}
 			}
+		} else if verdict != nil {
+			// The client did not receive the whole extent, so nothing may be
+			// published for this response.
+			handedOff = true
+			verdict(false)
 		}
 		return true
 	}
 	if res.Err == nil {
-		// A Range without a declared extent cannot be evaluated here; the
-		// ordinary chain forwards the request.
+		// A Range without a declared extent cannot be evaluated here. The bytes
+		// exist but this assembly cannot answer that shape, so the request falls
+		// back with an admission refusal — never an assembly failure.
+		rt.fallback(telemetry.ReasonActiveRefused)
 		return false
 	}
 	s.activeReadFailed(r, key, entry, res.Err)
@@ -970,6 +1078,12 @@ func (s *Server) activeReadFailed(r *http.Request, key string, entry *activecach
 		errors.Is(err, tiered.ErrTooManyUpstreams) || errors.Is(err, errActivePartialFirst) {
 		return
 	}
+	// An assembly that cannot produce its bytes makes this request fall back to
+	// the ordinary upstream path. The reason follows the error: the segment's own
+	// capacity/water-mark/closed refusal stays a refusal, everything else is an
+	// assembly failure. This is the single owner of that verdict — the caller
+	// does not count it again.
+	requestTelemetryFrom(r.Context()).fallback(activeAdmissionReason(err))
 	if errors.Is(err, activecache.ErrCapacity) ||
 		errors.Is(err, activecache.ErrLowDiskSpace) ||
 		errors.Is(err, activecache.ErrClosed) {
@@ -980,53 +1094,119 @@ func (s *Server) activeReadFailed(r *http.Request, key string, entry *activecach
 	entry.Fail(err)
 }
 
+// errActiveCommitAborted reports a conclusion that never happened because the
+// server is shutting down (or refused to schedule the work). It only exists so a
+// waiter is released instead of waiting out its timeout.
+var errActiveCommitAborted = errors.New("relay active: commit waiter aborted")
+
 // commitActiveAfterDelivery writes the ordinary URL variant once the assembly is
 // published. With wait it schedules that work on Server.background, keyed by
-// entry so every concurrent reader of one assembly shares a single waiter; the
-// handler has already flushed and returns immediately. Without wait it keeps the
-// previous observation-only behaviour for a multipart union: a body that was
-// already published may be recorded, nothing is awaited.
+// entry so every concurrent reader of one assembly shares a single variant
+// commit; the handler has already flushed and returns immediately. Without wait
+// it records a body another reader already published and nothing is awaited.
+//
+// verdict, when non-nil, is the seeding request's storage conclusion. It is
+// called exactly once with whether these bytes reached the store, so the request
+// can be reported as miss_stored or miss_unstored after the client is gone.
+//
+// The owner performs publication and the variant commit and broadcasts the
+// conclusion through the entry's shared activeCommit record. Every request that
+// needs the verdict — the owner and any later reader that arrived while it was
+// working — settles from that one conclusion, so miss_stored always means the
+// body is in the store *and* the URL variant names it. A reader that did not
+// seed the assembly and has no verdict to settle never keeps a waiter alive.
 //
 // Nothing is written unless Adopt/AdoptTrusted accepted the complete body at the
 // exact declared size, so a digest mismatch or a failed handoff can never leave
 // metadata naming bytes the store does not have. A publication that fails does
 // not affect the client's response, which is already complete.
-func (s *Server) commitActiveAfterDelivery(key string, entry *activecache.Entry, meta activeMetadata, wait bool) {
+func (s *Server) commitActiveAfterDelivery(key string, entry *activecache.Entry, meta activeMetadata, wait bool, verdict func(bool)) {
+	settle := func(stored bool) {
+		if verdict != nil {
+			verdict(stored)
+		}
+	}
 	// The entry's headers describe the response of the request that seeded it.
 	// A joiner on another URL (the same digest under another mirror or
 	// repository) may read the shared bytes, but committing those headers as its
 	// own variant would invent metadata its upstream never sent. Only the same
 	// URL/metadata scope writes a variant.
 	if meta.urlKey != "" && meta.urlKey != key {
+		settle(false)
 		return
 	}
 	if !wait {
-		if content, ok := entry.Content(); ok {
-			s.writeActiveVariant(key, content, meta)
+		content, ok := entry.Content()
+		if !ok {
+			settle(false)
+			return
 		}
+		settle(s.writeActiveVariant(key, content, meta) == nil)
 		return
 	}
-	if !s.activeCommits.begin(entry) {
-		// Another reader of this entry already owns its publication waiter.
+
+	// Claiming ownership and obtaining the shared conclusion are one operation:
+	// the registry installs the record and returns it, so a waiter can never
+	// observe an entry that is owned but has no conclusion to wait on.
+	commit, owner := s.activeCommits.begin(entry)
+	if !owner && verdict == nil {
+		// Nothing to settle: the owner's conclusion is not this request's
+		// business, and it must not keep a task alive.
 		return
 	}
 	if !s.background().start(func() {
-		defer s.activeCommits.finish(entry)
-		// WaitPublished is bounded by activePublishTimeout and settles on
-		// publish, failure, or manager close. The entry remains safe to read
-		// after the handler's reference is released: retirement only marks it
-		// closed and keeps any published Content, and the waiter needs nothing
-		// but the settlement channel and that value.
+		// Declared in reverse of the execution order: settle, broadcast, release.
+		// The broadcast must precede the release so a waiter that wakes never
+		// misses it, and only the owner releases: a waiter removing the record
+		// would leave a later participant waiting on a conclusion nobody owns.
+		var commitErr error
+		if owner {
+			defer s.activeCommits.release(entry, commit)
+			defer func() { commit.finish(commitErr) }()
+		}
+		stored := false
+		if verdict != nil {
+			defer func() { settle(stored) }()
+		}
+		// The wait is bounded by activePublishTimeout and settles on publish,
+		// failure, or manager close. The entry remains safe to read after the
+		// handler's reference is released: retirement only marks it closed and
+		// keeps any published Content.
 		ctx, cancel := context.WithTimeout(context.Background(), activePublishTimeout)
 		defer cancel()
-		content, err := entry.WaitPublished(ctx)
-		if err != nil {
-			logActivePublishFailure(key, err)
+		if owner {
+			content, err := entry.WaitPublished(ctx)
+			if err != nil {
+				logActivePublishFailure(key, err)
+				commitErr = err
+				return
+			}
+			// miss_stored needs the URL variant too: without it the next request
+			// without a digest capture has to fetch the object again.
+			if err := s.writeActiveVariant(key, content, meta); err != nil {
+				log.Printf("relay active: variant %q: %v", key, err)
+				commitErr = err
+				return
+			}
+			stored = true
 			return
 		}
-		s.writeActiveVariant(key, content, meta)
+		// Not the owner: the shared conclusion already covers publication and the
+		// variant commit this request did not perform.
+		select {
+		case <-commit.done:
+		case <-ctx.Done():
+			return
+		}
+		stored = commit.concluded() == nil
 	}) {
-		s.activeCommits.finish(entry)
+		if owner {
+			// Same order as the task's defers: broadcast, then release, so no
+			// waiter is left on a conclusion nobody owns.
+			commit.finish(errActiveCommitAborted)
+			s.activeCommits.release(entry, commit)
+		}
+		settle(false)
 	}
 }
 
@@ -1044,10 +1224,13 @@ func logActivePublishFailure(key string, err error) {
 	log.Printf("relay active: publish %q: %v", key, err)
 }
 
-// writeActiveVariant records the URL variant for a published entry.
-func (s *Server) writeActiveVariant(key string, content hashstore.Content, meta activeMetadata) {
+// writeActiveVariant records the URL variant for a published entry. It reports
+// why no metadata was written: the seeding request is only miss_stored once this
+// succeeds, because a published body with no URL variant sends the next request
+// back upstream unless its path also carries a digest.
+func (s *Server) writeActiveVariant(key string, content hashstore.Content, meta activeMetadata) error {
 	if meta.size >= 0 && content.Size != meta.size {
-		return
+		return fmt.Errorf("published %d bytes, expected %d", content.Size, meta.size)
 	}
 	stored := meta.stored
 	if stored == nil {
@@ -1063,7 +1246,7 @@ func (s *Server) writeActiveVariant(key string, content hashstore.Content, meta 
 		ExpiresAt:       meta.expiresAt,
 		Persistent:      meta.persistent,
 	}
-	_ = s.commitVariant(context.Background(), v, nil)
+	return s.commitVariant(context.Background(), v, nil)
 }
 
 // serveImmutableDigestHit answers a digest-addressed immutable path from the
@@ -1106,6 +1289,8 @@ func (s *Server) serveImmutableDigestHit(w http.ResponseWriter, r *http.Request,
 		StoredAt:        s.currentTime(),
 		ExpiresAt:       s.currentTime(),
 	}
+	// The digest names these bytes, so this is a local answer.
+	requestTelemetryFrom(r.Context()).setOutcome(telemetry.OutcomeHit)
 	return s.serveHit(w, r, key, path, v)
 }
 
@@ -1136,6 +1321,9 @@ func (s *Server) serveImmutableStaleHit(w http.ResponseWriter, r *http.Request, 
 			return false
 		}
 	}
+	// The merged immutable pattern states these bytes cannot change, so a stale
+	// variant is still a local answer.
+	requestTelemetryFrom(r.Context()).setOutcome(telemetry.OutcomeHit)
 	return s.serveHit(w, r, key, path, v)
 }
 

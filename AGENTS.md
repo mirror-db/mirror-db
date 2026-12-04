@@ -458,7 +458,9 @@ through these, not bare `fetch`, so user-agent + rate-limiting are uniform.
   (`{ name, host? | path?, fetch, status? }`). `server/mirrors/index.ts`
   aggregates them.
 - `tools/relay/` — Go relay server (domestic proxy that talks to the Worker via
-  `/@relay/`). See [Relay server](#relay-server) below. `tools/relay/activecache/`
+  `/@relay/`). See [Relay server](#relay-server) below. `tools/relay/telemetry/`
+  — OTel instruments, Prometheus exporter and the authenticated scrape endpoint;
+  `tools/relay/activecache/`
   — in-process assembly segment for immutable objects (one `PassiveCache` per
   key); `tools/relay/diskspace/` — free-space watermark guard shared by every
   local cache write.
@@ -895,6 +897,10 @@ prefetch:                    # background refresh; disabled while CACHE_DIR is e
   # concurrency: 4         # PREFETCH_CONCURRENCY; parallel background refreshes
   # max_tasks: 4096        # PREFETCH_MAX_TASKS; in-memory leases, not evicted
 
+metrics:
+  # token: ""              # METRICS_TOKEN; bearer for /.mirror-relay/metrics;
+  #                        # empty/blank serves a local 404 (endpoint disabled)
+
 acme:
   source: acme               # "acme" | "upstream" | URL origin
 ```
@@ -926,7 +932,10 @@ leaving the passive store enabled; those zeros are only an explicit switch, not
 a default. Prefetch is created only when the store
 exists, and reads `prefetch.concurrency` / `prefetch.max_tasks`
 (`PREFETCH_CONCURRENCY`, `PREFETCH_MAX_TASKS`); a non-positive value falls back
-to the default 4 / 4096.
+to the default 4 / 4096. `metrics.token` needs no explicit binding: the
+dots-to-underscores replacer maps it to `METRICS_TOKEN`; it is trimmed, and an
+empty value disables the scrape endpoint locally without disabling metric
+collection.
 
 ### Upstream transport
 
@@ -1152,9 +1161,17 @@ themselves. There is no separate TMP_DIR.
   `Prune` remove the metadata in the same transaction as the body. Hard bounds:
   16 variants per URL, 65536 rows globally, 32 KiB per encoded row; an
   over-limit write returns `ErrVariantLimit` and is ignored, never truncating.
+- `Store.Stats()` is the memory-only snapshot telemetry polls: LRU objects and
+  logical bytes, the variant-row gauge (seeded from the index at open and advanced
+  by each committed variant transaction), capacity = `cache.max_size`, and
+  cumulative evictions/evicted bytes since process start. Eviction counters count
+  capacity-LRU removals only — a `Delete`, `relay prune`, startup reconcile or the
+  replay of an index into a lowered budget is not one — and reset at restart.
+  `Objects`/`Bytes` are the LRU's live gauge; no bbolt, backend or allocation is
+  touched.
 - `relay prune` is the offline cleanup (see below), not part of serving.
-  Request caching, prefetch and the immutable active segment all sit beside this
-  store; telemetry is still a later milestone. `CACHE_DIR` must be writable by the
+  Request caching, prefetch, the immutable active segment and the `telemetry`
+  package all sit beside this store. `CACHE_DIR` must be writable by the
   service user; the unit's `ReadWritePaths` covers `/var/cache/mirror-relay`, so a
   custom directory needs a unit change.
 
@@ -1482,6 +1499,45 @@ can hit; a missing body, a size mismatch, a stale index or an unacceptable
 `identity` coding falls back to the ordinary upstream path. Nothing here writes
 a long-lived variant: the cache key is not populated by the predicted delivery.
 
+### Relay telemetry — [tools/relay/telemetry/](tools/relay/telemetry/)
+
+M4, [ADR 0020](docs/adr/0020-relay-telemetry.md). One fixed
+`GET|HEAD /.mirror-relay/metrics` on the existing HTTPS listener, served by a
+dedicated OpenTelemetry `MeterProvider` over a private Prometheus registry: the
+global provider is never read or written, scope labels are dropped and
+`target_info` keeps `service.name=mirror-relay` (plus `service.version` only when
+the build carries one).
+
+- **Credential.** `metrics.token` / `METRICS_TOKEN`, trimmed; empty disables the
+  endpoint locally. It is a bearer token of its own, never `secret.key` and never
+  the control-plane JWT. The exact path answers `401` for a missing/wrong token,
+  `405` for other methods, with `WWW-Authenticate: Bearer` and `no-store`; a
+  successful scrape is `no-store` too.
+- **Reserved root.** The whole `/.mirror-relay` root is relay-owned on both
+  routers. Known endpoints (`cert-pack`, `mirrors`, `pool`) keep their JWT guard,
+  the exact metrics path keeps its bearer check, and every other path at that
+  root or below it — doubled slashes, trailing slashes, deeper segments, case
+  variants — is a local `404` + `no-store`. None is ever forwarded upstream, so
+  an `Authorization` header cannot travel with a stray internal URL. The metrics
+  endpoint itself is not mirror traffic.
+- **Request accounting.** One recorder per request that resolved to a mirror, for
+  every method: non-`GET`/`HEAD` and a relay with no content store are `bypass`.
+  Client bytes are what the `ResponseWriter` accepted (`HEAD` is always zero);
+  upstream bytes are counted on the response body's `Read`, labelled by a typed
+  `source` (manifest omits `mirror`); `miss_stored`/`miss_unstored` is settled by
+  the detached publication task, with handler bytes/duration frozen at return.
+  Fallback is event-scoped, not per request.
+- **Lifecycle.** Instruments are process-scoped; gauges poll the store's
+  `Stats()` and the prefetch scheduler's in-memory snapshot at scrape time (cheap,
+  no I/O). `Server.Close` drains background work, settles any still-pending
+  request as `miss_unstored`, then shuts telemetry down last; a second `Close`
+  is silent. A telemetry failure never changes a response.
+- **Contract and scope.** The 17-instrument family list, labels, units and bucket
+  sets live in [ADR 0020](docs/adr/0020-relay-telemetry.md) and
+  [Relay 遥测](brainstorm/features/relay-telemetry.md); the exported Prometheus
+  names are pinned by tests, not only the OTel constants. OTLP, tracing,
+  Go/process collectors and external storage/dashboards are out of scope.
+
 ### `relay prune` — [tools/relay/prune.go](tools/relay/prune.go)
 
 Offline command: it loads only the `CACHE_*`/`S3_*` configuration, opens
@@ -1521,9 +1577,12 @@ content is still fetchable upstream.
   and the `handleRequest` order: policy decision → inbound directive sanitising →
   cache chain (unless passthrough) → proxy. It also owns the cache component
   lifecycle: hash store and prefetch first, then the active manager, and `Close`
-  stops the active manager before the store. Internal endpoints:
-  `/.mirror-relay/cert-pack`, `/.mirror-relay/mirrors`, `/.mirror-relay/pool`
-  (all JWT-guarded).
+  stops the active manager before the store, drains detached work, settles
+  leftover telemetry-pending requests and shuts telemetry down last. Internal
+  endpoints: `/.mirror-relay/cert-pack`, `/.mirror-relay/mirrors`,
+  `/.mirror-relay/pool` (all JWT-guarded) and `/.mirror-relay/metrics` (bearer
+  token); every other path under that root is a local 404, never an upstream
+  request.
 - `tools/relay/server/cache.go` — request-cache chain: lookup, hits,
   revalidation, MISS tee-and-store, metadata commit, ambiguity cleanup, index
   hash-prediction delivery, and stale digest hits. A hit only negotiates coding
@@ -1557,6 +1616,12 @@ content is still fetchable upstream.
   the adopter supports it and both sinks are complete), `digest_sink.go` (the
   per-entry `PrefixSinks` pair: a lazy SHA-1/SHA-256 hash plus the byte count
   that gates a trusted publication, ADR 0019).
+- `tools/relay/telemetry/` — `provider.go` (private registry, MeterProvider,
+  instruments, snapshot providers, shutdown), `metrics_http.go` (bearer check,
+  404/405/401, no-store), `recorder.go` (response writer, HEAD bytes, pending
+  storage settlement), `upstream.go` (context-typed source and body `Read`
+  counting), `types.go` (closed label vocabularies). Contract:
+  [ADR 0020](docs/adr/0020-relay-telemetry.md).
 - `tools/relay/diskspace/` — `Checker` for one directory: watermark probe,
   throttled mid-write recheck, `ErrLowDiskSpace`; platform probe in
   `probe_linux.go` / `probe_other.go`, degrading to "no watermark" when the probe
@@ -1696,6 +1761,20 @@ out-of-order assembly; an adopt-only adopter falls back; a partial read and
 `Adopt`). Shared-storage unit cases
 use a fake object store; the separate manual Docker RustFS 1.0.6 check is not part
 of CI. CI runs vet + test before building.
+
+M4 adds the telemetry contract tests: every exported Prometheus family name,
+label set, unit suffix, histogram bucket, `target_info` and the absence of scope
+labels; the bearer matrix (unconfigured local 404, 401/405/GET/HEAD, no token in
+a response); the reserved `/.mirror-relay` root on both routers, including
+doubled/trailing slashes, case variants and a 0-upstream `Authorization` probe;
+recorder `Write`/`ReadFrom`/io.Copy byte accounting with HEAD always zero; the
+pending-storage settlement at handler return, from the detached task and on
+`Close` (exactly once, both orderings); provider-panic zero snapshots; upstream
+`Read` counting by source with an observer panic contained; `SetMirror` label
+races; idempotent shutdown; the fixed/nil upstream transport; and the one-outcome
+vocabulary across real cache paths (hit, predicted, revalidations, stored/
+unstored misses, bypass including non-GET/HEAD, error), event-scoped fallbacks,
+prefetch runs/refusals and the active first-miss/joiner contract.
 
 Worker side (`pnpm test`, both vitest projects): `/relaytest` returns all eight
 cases with matching HEAD status/headers, relay-control merges without overriding

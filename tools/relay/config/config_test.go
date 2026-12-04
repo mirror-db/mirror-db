@@ -546,3 +546,39 @@ func TestActiveCacheConfigRejectsInvalid(t *testing.T) {
 		})
 	}
 }
+
+// TestMetricsToken pins the scrape credential: trimmed, independent of
+// relay.secret_key, and empty when unset (which disables the endpoint locally).
+func TestMetricsToken(t *testing.T) {
+	old := viper.Get("metrics.token")
+	t.Cleanup(func() { viper.Set("metrics.token", old) })
+
+	viper.Set("metrics.token", "")
+	if got := GetMetricsToken(); got != "" {
+		t.Fatalf("unset token = %q, want empty", got)
+	}
+
+	viper.Set("metrics.token", "  scrape-me  ")
+	if got := GetMetricsToken(); got != "scrape-me" {
+		t.Fatalf("token = %q, want trimmed", got)
+	}
+
+	viper.Set("metrics.token", "   ")
+	if got := GetMetricsToken(); got != "" {
+		t.Fatalf("whitespace token = %q, want empty", got)
+	}
+}
+
+// METRICS_TOKEN is the documented env override; the generic dots-to-underscores
+// replacer already maps metrics.token onto it.
+func TestMetricsTokenFromEnv(t *testing.T) {
+	old := viper.Get("metrics.token")
+	t.Cleanup(func() { viper.Set("metrics.token", old) })
+
+	viper.Set("metrics.token", nil) // no explicit override: fall through to env
+	t.Setenv("METRICS_TOKEN", " env-scrape ")
+
+	if got := GetMetricsToken(); got != "env-scrape" {
+		t.Fatalf("env token = %q, want trimmed env value", got)
+	}
+}

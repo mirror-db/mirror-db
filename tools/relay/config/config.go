@@ -105,6 +105,17 @@ func GetAcmeEmail() string         { return viper.GetString("acme.email") }
 func GetAcmeCA() string            { return viper.GetString("acme.ca") }
 func GetAcmeAgree() bool           { return viper.GetBool("acme.agree") }
 
+// GetMetricsToken returns the bearer token protecting the Prometheus endpoint at
+// /.mirror-relay/metrics. It is trimmed, and an empty result means the endpoint
+// is not configured: the relay then answers a local 404 and never forwards the
+// path upstream. It is read once at startup, like every other setting.
+//
+// It is deliberately independent of relay.secret_key: the metrics token is a
+// scrape credential, not a signing key.
+func GetMetricsToken() string {
+	return strings.TrimSpace(viper.GetString("metrics.token"))
+}
+
 // --- Hash content store ---
 
 // bindHashStoreEnv maps the cache keys onto the env names operators and the

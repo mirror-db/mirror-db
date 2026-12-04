@@ -46,12 +46,15 @@
 
 ## M4：运行遥测
 
-- **状态**：设计已确认，待实现
+- **状态**：已完成（2026-12-01；代码与测试落地，未部署验证）
 - **目标**：提供 relay 遥测接口，使缓存命中、上游回退、容量回收和 prefetch 运行状态可观察。
 - **进入条件**：已满足。M3 完成；OTel Prometheus exporter、固定 Bearer token 端点、低基数属性、指标清单、histogram bucket 和进程内生命周期均已确认。
 - **包含的 features**：[Relay 遥测](features/relay-telemetry.md)
-- **不包含**：外部指标存储、告警与展示系统。
+- **决策记录**：[ADR 0020](../docs/adr/0020-relay-telemetry.md)
+- **不包含**：外部指标存储、告警与展示系统、OTLP 推送、tracing、Go/process collector、第二监听端口。
 - **完成条件**：
-  1. 遥测接口按确认的鉴权与格式提供指标。
-  2. 缓存、存储回退、LRU 和 prefetch 的关键状态及故障可通过接口观察。
+  1. 固定 `GET|HEAD /.mirror-relay/metrics` 在现有 HTTPS 监听器上由独立 `MeterProvider` + Prometheus exporter 输出；`metrics.token` / `METRICS_TOKEN` 是独立 Bearer，空白时精确端点本地 `404`，缺失/错误 `401`、其他方法 `405`，成功与失败响应均 `no-store`。整个 `/.mirror-relay` 根由 relay 本地保留：已知端点保持各自鉴权，其余路径（双斜杠、尾斜杠、大小写变体、更深段）在两个路由器上本地 `404`，不向上游转发 `Authorization`。
+  2. 请求结果/客户端字节/请求时长、上游字节（按 `source`，manifest 省略 `mirror`）、缓存回退事件、存储 gauge/驱逐 counter 与 prefetch gauge/runs/refusals/duration 均按封闭低基数标签输出；抓取名、单位后缀、bucket、`target_info` 与无 scope 标签由契约测试断言。`capacity` 表示 `cache.max_size`，前端字节以 `ResponseWriter` 实际接受量为准（HEAD 为 0），上游字节以 body `Read` 为准。
+  3. 所有 resolved mirror 请求都有唯一 outcome（非 `GET`/`HEAD` 与 `CACHE_DIR` 空为 `bypass`）；fallback 按事件计数；`miss_stored`/`miss_unstored` 由 detached 发布任务异步定稿，关闭时被丢弃的 pending 请求以 `miss_unstored` 恰好一次结算；gauge 在 scrape 时只读内存 `Stats()`/scheduler 快照，无存储 I/O。
+  4. 进程内计数器重启归零、不持久化；遥测失败只影响本次 scrape；`Server.Close` 最后关闭 telemetry，重复关闭无伪错误。完整 `-race`、`vet`、`build`、tidy 与两架构交叉编译通过；未部署验证。
 - **依赖**：M3。

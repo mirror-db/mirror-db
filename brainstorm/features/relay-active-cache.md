@@ -22,12 +22,12 @@
 
 ## 实现
 
-- 依赖 `github.com/geektr-cloud/go-tiered-cache v0.0.1`；每个不可变对象一个 `PassiveCache`，由 `activecache.Manager` 按 key 管理。key 为捕获到的 `sha256:<hex>` / `sha1:<hex>`，无摘要时为 URL key（仅去重同一路径的并发请求）。
+- 依赖 `github.com/geektr-cloud/go-tiered-cache v0.0.2`；每个不可变对象一个 `PassiveCache`，由 `activecache.Manager` 按 key 管理。key 为捕获到的 `sha256:<hex>` / `sha1:<hex>`，无摘要时为 URL key（仅去重同一路径的并发请求）。
 - 首个 `Acquire` 成为 creator，唯一联系上游；后续读者等待 `Init`，失败则回落普通链路。这就是不可变对象的 singleflight。
 - 片段写入 `<CACHE_DIR>/.tmp` 的 scratch 文件；完整后经 `hashstore.Adopt` 发布。`Adopt` 只接受该目录下大小相符的完整普通文件，一次读取重算 SHA-1 与 SHA-256；policy 捕获的摘要是期望值，不符则不发布且不碰已有 body。
 - `entryStore` 同时实现 `tiered.Store` 与 `CacheHandoff`：正常路径 `FinalizeFromCache` 原地 adopt，回退路径 `Finalize` 复制后 adopt。
 - 发布后 entry 立即离开 active map，scratch 名被 Reclaim；已有读者用发布前打开的本地 fd 继续 drain，字节预算保留到最后一个引用释放。LRU/驱逐仍属 hashstore。
-- 完整交付或覆盖整个对象的 Range 交付后，等待 `Adopt`（上限 60s）再写普通 URL variant，让后续无摘要请求也能本地命中；发布失败或大小不符则不写。
+- 完整交付或覆盖整个对象的 Range 交付后，等待 `Adopt`（上限 60s）再写普通 URL variant，让后续无摘要请求也能本地命中；发布失败或大小不符则不写。同一 entry 只有一个 owner 写 variant，其他完成同一装配的读者共享这次提交，不各写一份。
 - Seed 使用 `Accept-Encoding: identity`，multipart Range 只转发第一段；`206` 必须带具体总长度。以下情况回退普通链路：未知/零长度、超过 `CACHE_MAX_SIZE`、`200` 回应 Range、`206` 无总长、写禁止条件（`no-store`/`private`/非 `Accept-Encoding` 的 `Vary`/非 identity 编码等）、容量或磁盘水位拒绝。
 - 选择 `PassiveCache` 而非 `SequentialCache`：后者要求从 0 顺序读完整前缀且只有一个上游，无法服务任意 offset 的 layer 续传、multipart Range 或 `416`。
 - 限额：`CACHE_ACTIVE_MAX_ENTRIES`（默认 64）、`CACHE_ACTIVE_CAPACITY`（默认 `cache.max_size`，不可更大）、`CACHE_ACTIVE_IDLE_TIMEOUT`（默认 10m）。已知大小在 `Init` 预留；未知大小单独准入并按写入增长封顶；`StalledTime` 超时的空转 entry 被回收。已准入的 entry 不因容量或水位中途失败。
@@ -44,4 +44,4 @@
 
 ## 状态
 
-已实现（2026-11-27；代码与测试落地，未部署验证）。依赖 `go-tiered-cache v0.0.1`；发布顺序 Relay 先、Worker manifest 后，避免较早的严格 Relay 因未知 `rules` 键丢弃整份 policy。语义见 [ADR 0016](../../docs/adr/0016-tiered-active-cache-for-immutable-objects.md)，字段定义见 [ADR 0015](../../docs/adr/0015-immutable-policy-rule.md)。
+已实现（2026-11-27；代码与测试落地，未部署验证）。依赖 `go-tiered-cache v0.0.2`；发布顺序 Relay 先、Worker manifest 后，避免较早的严格 Relay 因未知 `rules` 键丢弃整份 policy。语义见 [ADR 0016](../../docs/adr/0016-tiered-active-cache-for-immutable-objects.md)，字段定义见 [ADR 0015](../../docs/adr/0015-immutable-policy-rule.md)。

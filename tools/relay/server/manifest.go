@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/mirror-db/mirror-db/tools/relay/telemetry"
 )
 
 // manifestURL is the endpoint the manifest is fetched from. The configured
@@ -126,6 +128,9 @@ func (s *Server) fetchManifest(ctx context.Context) error {
 }
 
 func (s *Server) manifestRequest(ctx context.Context, method, etag string) (*http.Response, error) {
+	// The manifest is one upstream exchange per refresh and is not scoped to a
+	// mount, so it is counted under source=manifest with no mirror label.
+	ctx = telemetry.WithUpstreamSource(ctx, telemetry.SourceManifest, "")
 	req, err := http.NewRequestWithContext(ctx, method, s.manifestURL(), nil)
 	if err != nil {
 		return nil, err
@@ -133,5 +138,16 @@ func (s *Server) manifestRequest(ctx context.Context, method, etag string) (*htt
 	if etag != "" {
 		req.Header.Set("If-None-Match", etag)
 	}
-	return s.client.Do(req)
+	return s.manifestClient().Do(req)
+}
+
+// manifestClient returns the client the watcher uses. The relay's own client
+// stays unwrapped so the request context alone decides whether an exchange is
+// counted; the copy adds the counting transport only when telemetry is on.
+func (s *Server) manifestClient() *http.Client {
+	observer := s.upstreamObserver()
+	if observer == nil {
+		return s.client
+	}
+	return &http.Client{Transport: telemetry.NewUpstreamTransport(s.client.Transport, observer)}
 }

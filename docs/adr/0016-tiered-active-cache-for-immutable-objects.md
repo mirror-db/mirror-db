@@ -31,7 +31,7 @@ tiered cache: passive fragment tier in front, complete-object tier behind.
 
 ## Decision
 
-### 1. Use `go-tiered-cache v0.0.1` rather than reimplement paging
+### 1. Use `go-tiered-cache v0.0.2` rather than reimplement paging
 
 `github.com/geektr-cloud/go-tiered-cache` (package `tiered`) provides what the
 relay needs: one `PassiveCache` per immutable object, byte-range coalescing across
@@ -159,8 +159,10 @@ its URL rather than by a declared digest.
 - **Variant commit:** after a delivery that completed the object, the HTTP layer
   flushes and returns, and a detached per-entry waiter (bounded at 60 s) writes
   the ordinary URL variant once publication succeeds, so a later request without
-  a digest capture is still served locally. The client's response and its EOF
-  never wait for the store.
+  a digest capture is still served locally. One entry has one commit: concurrent
+  readers that finished the same assembly share the owner's waiter and variant
+  write instead of each writing one. The client's response and its EOF never wait
+  for the store.
 - **Non-immutable requests are untouched.** They never enter the manager and keep
   `streamAndStore` exactly as ADR 0011 defined it.
 

@@ -80,13 +80,29 @@ type Content struct {
 	Size   int64
 }
 
-// Stats is a point-in-time view of the store's accounting. Capacity is the LRU
-// budget (CACHE_MAX_SIZE), which is also the largest single body the store will
-// keep.
+// Stats is a point-in-time view of the store's accounting. Every field is read
+// from memory: a scrape never touches bbolt or the backend.
+//
+// Objects and Bytes are the LRU's live gauge. Variants is the number of stored
+// response-variant rows, seeded from the index at open and advanced by each
+// committed variant transaction. Capacity is the LRU budget (CACHE_MAX_SIZE),
+// which is also the largest single body the store will keep. Evictions and
+// EvictedBytes count this process's capacity evictions only — an object pushed
+// out by an LRU Put because the budget was full, from either a commit of a new
+// body or the read-side promotion that keeps a served body resident, with
+// EvictedBytes summing their logical byte weights. A Delete, a prune, a
+// reconcile or the startup replay of an index into a lowered budget is not a
+// capacity eviction. Both counters are cumulative for this process and restart
+// at zero. The eviction is counted from the LRU's own accounting, so it still
+// counts when the body's removal is deferred by an in-flight publish; Bytes
+// stays the LRU's live gauge either way.
 type Stats struct {
-	Objects  int
-	Bytes    int64
-	Capacity int64
+	Objects      int
+	Variants     int
+	Bytes        int64
+	Capacity     int64
+	Evictions    uint64
+	EvictedBytes uint64
 }
 
 // Store is one relay's view of the content store.
@@ -104,6 +120,13 @@ type Store struct {
 	// in-memory weight must never disagree.
 	mu  sync.Mutex
 	lru lru.Cache[objectMeta]
+
+	// evictionBase is the LRU's capacity-eviction telemetry once startup replay
+	// finished. Replaying an index into a lowered budget evicts, but that is
+	// startup accounting rather than runtime work, so Stats reports the delta.
+	// Only written during open, before the store is shared.
+	evictionBaseCount  uint64
+	evictionBaseWeight uint64
 
 	// publishing counts digests whose body is already visible in storage but not
 	// yet in the index. A reconcile pass must not treat them as orphans or
@@ -234,6 +257,13 @@ func openWith(cfg Config, b backend, reconcile bool) (*Store, error) {
 		}
 		s.removeAllLocked(context.Background(), evicted)
 	}
+
+	// Startup replay may evict when the index no longer fits a lowered budget.
+	// That is accounting for work done before this process served anything, so
+	// it is the baseline the runtime eviction counters are measured from.
+	base := s.lru.Stats()
+	s.evictionBaseCount = base.EvictionsCapacity
+	s.evictionBaseWeight = base.EvictedWeightCapacity
 
 	if reconcile {
 		s.wg.Add(1)
@@ -848,14 +878,27 @@ func (s *Store) Delete(ctx context.Context, algo Algorithm, digest string) error
 	return nil
 }
 
-// Stats reports current accounting.
+// Stats reports current accounting from memory only, so it is safe to scrape on
+// a hot path: no bbolt read, no backend call, no allocation.
 func (s *Store) Stats() Stats {
 	st := s.lru.Stats()
 	return Stats{
-		Objects:  st.Len,
-		Bytes:    int64(st.CurrentSize),
-		Capacity: s.maxSize,
+		Objects:      st.Len,
+		Variants:     s.index.variantGauge(),
+		Bytes:        int64(st.CurrentSize),
+		Capacity:     s.maxSize,
+		Evictions:    counterDelta(st.EvictionsCapacity, s.evictionBaseCount),
+		EvictedBytes: counterDelta(st.EvictedWeightCapacity, s.evictionBaseWeight),
 	}
+}
+
+// counterDelta subtracts a startup baseline from a monotonic counter. The guard
+// only protects against an unexpected reset; the LRU counters never decrease.
+func counterDelta(current, base uint64) uint64 {
+	if current < base {
+		return 0
+	}
+	return current - base
 }
 
 // Reconcile retries queued deletions and, for local storage, repairs the index

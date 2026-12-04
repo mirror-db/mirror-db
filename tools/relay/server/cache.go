@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/mirror-db/mirror-db/tools/relay/hashstore"
+	"github.com/mirror-db/mirror-db/tools/relay/telemetry"
 )
 
 // Cache chain (M2).
@@ -63,6 +64,20 @@ func (s *Server) serveCache(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 
+	// Reaching this point means the request resolved to a mirror and the cache
+	// was consulted. Whatever happens next it went upstream without becoming an
+	// entry until proven otherwise, so the pessimistic verdict is a MISS that
+	// stored nothing; every local answer below replaces it, and a stored body
+	// replaces it from the detached publication task.
+	rt := requestTelemetryFrom(r.Context())
+	rt.setOutcome(telemetry.OutcomeMissUnstored)
+	// The recorder was labelled from the manifest snapshot the handler read
+	// before its policy decision. This request is served from the snapshot
+	// resolved here, so a refresh in between must not leave the sample — or the
+	// mirror its upstream bytes are filed under — on a mount that no longer
+	// routes it.
+	rt.relabel(mirror.Name)
+
 	key := cacheKey(mirror, path, r.URL)
 
 	requestPolicy := requestCachePolicyFrom(r)
@@ -91,6 +106,9 @@ func (s *Server) serveCache(w http.ResponseWriter, r *http.Request) bool {
 	variants, err := s.hashStore.Variants(r.Context(), key)
 	if err != nil {
 		log.Printf("relay cache: list %q: %v", key, err)
+		// Local metadata exists but cannot be read: a real fall back, not a
+		// cold miss.
+		rt.fallback(telemetry.ReasonStorageError)
 		return false
 	}
 
@@ -109,8 +127,21 @@ func (s *Server) serveCache(w http.ResponseWriter, r *http.Request) bool {
 		// A client that asked for revalidation (no-cache, max-age=0, Pragma:
 		// no-cache) must reach the upstream, even though the predicted delivery
 		// would satisfy the request without one.
-		if expectedOK && !requestPolicy.forceRevalidate && s.servePredicted(w, r, key, path, expected, expectedGen) {
-			return true
+		if expectedOK && !requestPolicy.forceRevalidate {
+			// A prediction was possible: the fresh index names a package body
+			// the client's coding choices can take. It either answers the
+			// request or is a failed prediction, never a hit.
+			predictable := expected.Kind == "package" && AcceptEncodingFromRequest(r).Accepts(CodingIdentity)
+			if predictable {
+				rt.setOutcome(telemetry.OutcomePredicted)
+			}
+			if s.servePredicted(w, r, key, path, expected, expectedGen) {
+				return true
+			}
+			if predictable {
+				rt.setOutcome(telemetry.OutcomeMissUnstored)
+				rt.fallback(telemetry.ReasonPredictionFailed)
+			}
 		}
 		if digestHitEligible {
 			// A body already published under the path's digest is the same bytes
@@ -136,6 +167,7 @@ func (s *Server) serveCache(w http.ResponseWriter, r *http.Request) bool {
 			if s.prefetch != nil {
 				s.prefetch.TouchNormalVariant(key, v, s.currentTime())
 			}
+			rt.setOutcome(telemetry.OutcomeHit)
 			return s.serveHit(w, r, key, path, v)
 		}
 		// An OCI digest address may still be servable locally even though the
@@ -166,11 +198,30 @@ func (s *Server) serveCache(w http.ResponseWriter, r *http.Request) bool {
 		// Several records with different Vary sets all match. Picking one would
 		// invent an identity the upstream never stated, so re-fetch instead.
 		log.Printf("relay cache: %q is ambiguous (%d matching variants), re-fetching", key, len(matches))
+		rt.fallback(telemetry.ReasonAmbiguousVariant)
 		s.serveMiss(w, r, dispositionRequest{
 			key: key, path: path, writable: true, cleanupAmbiguous: true, allowResponseActive: true,
 		})
 		return true
 	}
+}
+
+// relabel records the mount that actually serves this request. The request state
+// and the recorder are updated under the same lock, so the sample's mirror and
+// the mirror later cache exchanges label their upstream bytes with can never
+// disagree. The recorder's own SetMirror is the second guard: it refuses once the
+// record is frozen.
+func (t *requestTelemetry) relabel(mirror string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.done {
+		return
+	}
+	t.mirror = mirror
+	t.recorder.SetMirror(mirror)
 }
 
 // cacheKey is the mirror name plus the mount-relative escaped path and the raw
@@ -256,16 +307,21 @@ func (s storedRepresentationSource) openSection(ctx context.Context, offset, len
 // deliverRepresentation. It returns false only if the caller should use the
 // ordinary proxy path; definite body loss is converted into a cache miss inside.
 func (s *Server) serveHit(w http.ResponseWriter, r *http.Request, key, path string, v hashstore.Variant) bool {
+	rt := requestTelemetryFrom(r.Context())
 	storedCoding, ok := ContentCodingFromHeaders(v.ResponseHeaders)
 	if !ok {
 		log.Printf("relay cache: %q has unsupported Content-Encoding %q", key, v.ResponseHeaders.Get("Content-Encoding"))
 		// Do not leave an entry that can only ever fall back upstream while
 		// still occupying the store.
 		s.dropVariant(v)
+		rt.setOutcome(telemetry.OutcomeMissUnstored)
+		rt.fallback(telemetry.ReasonStorageError)
 		return false
 	}
 	target, transcode, acceptable := AcceptEncodingFromRequest(r).Negotiate(storedCoding)
 	if !acceptable {
+		rt.setOutcome(telemetry.OutcomeMissUnstored)
+		rt.fallback(telemetry.ReasonCodingUnacceptable)
 		return false
 	}
 	// A digest-addressed or no-transform response may not be re-encoded. When
@@ -274,6 +330,8 @@ func (s *Server) serveHit(w http.ResponseWriter, r *http.Request, key, path stri
 	// the stored coding falls through.
 	if transcode && TranscodingForbidden(v.ResponseHeaders, path) {
 		if !AcceptEncodingFromRequest(r).Accepts(storedCoding) {
+			rt.setOutcome(telemetry.OutcomeMissUnstored)
+			rt.fallback(telemetry.ReasonCodingUnacceptable)
 			return false
 		}
 		target, transcode = storedCoding, false
@@ -326,8 +384,16 @@ func (s *Server) serveHit(w http.ResponseWriter, r *http.Request, key, path stri
 		// The caller owns the body. A ranged transcoding request reaches
 		// upstream: slicing a stream while decoding it would need a full copy.
 		if transcode && strings.TrimSpace(r.Header.Get("Range")) == "" {
-			return s.serveTranscoded(w, r, v, storedCoding, target)
+			if s.serveTranscoded(w, r, v, storedCoding, target) {
+				return true
+			}
+			rt.setOutcome(telemetry.OutcomeMissUnstored)
+			return false
 		}
+		// Only a transcoded representation defers its body, so this is the
+		// ranged-transcode fall back.
+		rt.setOutcome(telemetry.OutcomeMissUnstored)
+		rt.fallback(telemetry.ReasonRangeTranscode)
 		return false
 	}
 	if errors.Is(res.Err, hashstore.ErrNotFound) {
@@ -338,6 +404,8 @@ func (s *Server) serveHit(w http.ResponseWriter, r *http.Request, key, path stri
 		return true
 	}
 	log.Printf("relay cache: open %q: %v", key, res.Err)
+	rt.setOutcome(telemetry.OutcomeMissUnstored)
+	rt.fallback(telemetry.ReasonStorageError)
 	return false
 }
 
@@ -380,6 +448,10 @@ func (s *Server) serveStaleDigestHit(w http.ResponseWriter, r *http.Request, key
 	if !exists || size != v.BodySize {
 		return false
 	}
+	// The metadata is stale but the bytes are the object the path names, so this
+	// is a local answer. serveHit downgrades the verdict if the body turns out
+	// to be gone.
+	requestTelemetryFrom(r.Context()).setOutcome(telemetry.OutcomeHit)
 	return s.serveHit(w, r, key, path, v)
 }
 
@@ -387,17 +459,23 @@ func (s *Server) serveStaleDigestHit(w http.ResponseWriter, r *http.Request, key
 // gone. It drops the stale metadata and answers the request as a fresh miss.
 func (s *Server) repairMissingVariant(w http.ResponseWriter, r *http.Request, key, path string, v hashstore.Variant) {
 	s.dropVariant(v)
+	rt := requestTelemetryFrom(r.Context())
+	rt.setOutcome(telemetry.OutcomeMissUnstored)
+	rt.fallback(telemetry.ReasonBodyMissing)
 	s.serveMiss(w, r, dispositionRequest{key: key, path: path, writable: true, allowResponseActive: true})
 }
 
 func (s *Server) serveTranscoded(w http.ResponseWriter, r *http.Request, v hashstore.Variant, from, to ContentCoding) bool {
+	rt := requestTelemetryFrom(r.Context())
 	rc, _, err := s.hashStore.Get(r.Context(), hashstore.SHA256, v.BodySHA256)
 	if err != nil {
 		if errors.Is(err, hashstore.ErrNotFound) {
 			s.dropVariant(v)
+			rt.fallback(telemetry.ReasonBodyMissing)
 			return false
 		}
 		log.Printf("relay cache: transcode open %q: %v", v.URL, err)
+		rt.fallback(telemetry.ReasonStorageError)
 		return false
 	}
 	defer rc.Close()
@@ -405,6 +483,7 @@ func (s *Server) serveTranscoded(w http.ResponseWriter, r *http.Request, v hashs
 	body, err := Transcode(rc, from, to)
 	if err != nil {
 		log.Printf("relay cache: transcode %q: %v", v.URL, err)
+		rt.fallback(telemetry.ReasonStorageError)
 		return false
 	}
 	defer body.Close()
@@ -570,7 +649,12 @@ func storableMetadata(h http.Header, directives RelayDirectives, noVary bool) bo
 // byte, and never waits for the store. The task learns from the delivery outcome
 // whether a variant may be written, so a truncated or aborted client response
 // still leaves no metadata naming a body it never received.
-func (s *Server) streamAndStore(w http.ResponseWriter, r *http.Request, resp *http.Response, key string, directives RelayDirectives, old *hashstore.Variant, cleanupAmbiguous bool) {
+//
+// accountStorage says this delivery is a plain MISS whose storage half is the
+// outcome: the recorder then reports miss_stored/miss_unstored from the detached
+// task instead of when the handler returns. A revalidated 200 never waits for
+// that verdict (its outcome is fixed), so it passes false.
+func (s *Server) streamAndStore(w http.ResponseWriter, r *http.Request, resp *http.Response, key string, directives RelayDirectives, old *hashstore.Variant, cleanupAmbiguous, accountStorage bool) {
 	stored, persistent := responseVariantHeaders(resp.Header, directives)
 	storedAt := s.currentTime()
 	expiresAt := freshnessExpiry(stored, directives, storedAt)
@@ -613,6 +697,30 @@ func (s *Server) streamAndStore(w http.ResponseWriter, r *http.Request, resp *ht
 		pw         *io.PipeWriter
 		deliveryCh chan bool
 	)
+	// The delivery outcome must reach the detached task on every path, including
+	// a panic before the write loop is reached: a task that never learns it would
+	// hold the server's background drain and leave a pending recorder unsettled.
+	// It is registered before the task starts for exactly that reason, and the
+	// task's own deferred false is the only other writer.
+	outcome := false
+	defer func() {
+		if pw != nil {
+			if outcome {
+				_ = pw.Close()
+			} else {
+				_ = pw.CloseWithError(errClientAborted)
+			}
+		}
+		if deliveryCh != nil {
+			deliveryCh <- outcome
+		}
+	}()
+
+	// The recorder is captured before the handler returns; the detached task
+	// reports the storage verdict through it, even when it concludes after the
+	// response is gone.
+	rt := requestTelemetryFrom(r.Context())
+	account := accountStorage && rt != nil
 	if storeBody {
 		pr, writer := io.Pipe()
 		pw = writer
@@ -628,6 +736,12 @@ func (s *Server) streamAndStore(w http.ResponseWriter, r *http.Request, resp *ht
 		// delivery outcome is unknown.
 		stop := s.background().stopping()
 		if !s.background().start(func() {
+			// The verdict is deferred to the end of this task on every path: a
+			// concluded request that is never settled would leak the recorder.
+			storedOK := false
+			if account {
+				defer func() { rt.finishStorage(storedOK) }()
+			}
 			// Closing the reader is what unblocks a tee write after Put stops
 			// reading (an oversized body or any store error). It must run even if
 			// Put panics.
@@ -670,6 +784,7 @@ func (s *Server) streamAndStore(w http.ResponseWriter, r *http.Request, resp *ht
 			if err := s.commitVariant(context.Background(), next, old); err != nil {
 				return
 			}
+			storedOK = true
 			if cleanupAmbiguous {
 				s.removeOtherVariants(key, next)
 			}
@@ -681,27 +796,15 @@ func (s *Server) streamAndStore(w http.ResponseWriter, r *http.Request, resp *ht
 			pw = nil
 			deliveryCh = nil
 			storeBody = false
+			account = false
+		} else if account {
+			// Only now does a detached task own the request's verdict. Announcing
+			// it before a task exists would leave a request unrecorded.
+			rt.expectStorage()
 		}
 	} else if !nonIdentity {
 		log.Printf("relay cache: %q declares %d bytes (budget %d), serving without storing", key, putSize, budget)
 	}
-
-	// The outcome must reach the detached task on every path, including a panic
-	// in the write loop below: a task that never learns the outcome would hold
-	// the server's background drain forever.
-	outcome := false
-	defer func() {
-		if pw != nil {
-			if outcome {
-				_ = pw.Close()
-			} else {
-				_ = pw.CloseWithError(errClientAborted)
-			}
-		}
-		if deliveryCh != nil {
-			deliveryCh <- outcome
-		}
-	}()
 
 	buf := make([]byte, 32*1024)
 	tee := storeBody
@@ -891,6 +994,13 @@ func deliverRaw(w http.ResponseWriter, resp *http.Response) {
 // buildUpstreamRequest maps an inbound request onto the upstream origin using
 // the same host and base-path rules as rewriteUpstream.
 func (s *Server) buildUpstreamRequest(ctx context.Context, in *http.Request) (*http.Request, error) {
+	// Every exchange the cache chain makes on behalf of a client request is a
+	// cache source: misses, revalidations, active seeds and hole fills. A
+	// background refresh sets its own source and carries no request telemetry, so
+	// its label is never overwritten here.
+	if t := requestTelemetryFrom(ctx); t != nil && s.upstreamObserver() != nil {
+		ctx = telemetry.WithUpstreamSource(ctx, telemetry.SourceCache, t.mirror)
+	}
 	out := in.Clone(ctx)
 	out.RequestURI = ""
 	out.URL = cloneInboundURL(in.URL)
@@ -950,9 +1060,15 @@ func (s *Server) roundTrip(req *http.Request) (*http.Response, error) {
 
 func (s *Server) writeUpstreamError(w http.ResponseWriter, r *http.Request, err error) {
 	if r.Context().Err() != nil {
+		// The client went away before any response existed: no relay error was
+		// produced, so the request keeps the outcome its path implied.
 		return
 	}
 	log.Printf("relay cache: upstream error for %s %s: %v", r.Method, r.URL.Redacted(), err)
+	// A 502 the relay raises itself is the one cache outcome that is error: no
+	// usable response was produced. An upstream 404/410/5xx is a response and is
+	// delivered as a miss instead.
+	requestTelemetryFrom(r.Context()).setOutcome(telemetry.OutcomeError)
 	http.Error(w, "upstream error", http.StatusBadGateway)
 }
 

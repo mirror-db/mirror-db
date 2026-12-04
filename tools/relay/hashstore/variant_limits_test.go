@@ -58,6 +58,10 @@ func forceVariantTotal(t *testing.T, s *Store, n int) {
 	}); err != nil {
 		t.Fatalf("set variant total: %v", err)
 	}
+	// Keep the in-memory gauge equal to the counter this helper just forced, so
+	// a caller that scrapes afterwards sees the same drifted state the limit
+	// check does instead of a stale, unrelated number.
+	s.index.publishVariantGauge(n)
 }
 
 func hasVariantEncoding(v Variant, encoding string) bool {
@@ -89,8 +93,13 @@ func TestVariantLimitPerURL(t *testing.T) {
 	if err := s.PutVariant(context.Background(), syntheticVariant(url, "overflow")); !errors.Is(err, ErrVariantLimit) {
 		t.Fatalf("17th identity: got %v, want ErrVariantLimit", err)
 	}
-	if got := s.Stats(); got != before {
+	if got := s.Stats(); got.Objects != before.Objects || got.Bytes != before.Bytes ||
+		got.Capacity != before.Capacity || got.Evictions != before.Evictions ||
+		got.EvictedBytes != before.EvictedBytes {
 		t.Fatalf("variant metadata changed body accounting: %+v before %+v", got, before)
+	}
+	if got := s.Stats().Variants; got != maxVariantsPerURL {
+		t.Fatalf("variants gauge = %d, want %d", got, maxVariantsPerURL)
 	}
 
 	// Updating an existing identity is always allowed.
@@ -478,6 +487,9 @@ func TestStaleVariantRefDoesNotDeleteLiveRow(t *testing.T) {
 	if len(got) != 1 || got[0].BodySHA256 != newBody.SHA256 {
 		t.Fatalf("stale reference deleted the live variant: %+v", got)
 	}
+	if counts := gaugeAndRows(t, s); counts.gauge != 1 || counts.rows != 1 || counts.total != 1 {
+		t.Fatalf("stale reference moved the gauge: %+v, want one row everywhere", counts)
+	}
 }
 
 // A corrupt or unknown-version row is skipped for reads and replaceable or
@@ -517,6 +529,9 @@ func TestVariantCorruptRowsSelfHeal(t *testing.T) {
 	if got := variantsFor(t, s, url); len(got) != 2 {
 		t.Fatalf("delete left %d variants", len(got))
 	}
+	if got := gaugeAndRows(t, s); got.gauge != 2 || got.rows != 2 || got.total != 2 {
+		t.Fatalf("after deleting the corrupt row: %+v, want two rows everywhere", got)
+	}
 
 	// Replace treats a corrupt old row as absent and still writes the new one.
 	good1Key, err := variantKey(mustNormalizeVariant(t, good1))
@@ -543,6 +558,9 @@ func TestVariantCorruptRowsSelfHeal(t *testing.T) {
 	}
 	if !foundBr || !foundZstd {
 		t.Fatalf("variants = %+v, want br and zstd", got)
+	}
+	if counts := gaugeAndRows(t, s); counts.gauge != 2 || counts.rows != 2 || counts.total != 2 {
+		t.Fatalf("after replacing a corrupt row: %+v, want two rows everywhere", counts)
 	}
 }
 

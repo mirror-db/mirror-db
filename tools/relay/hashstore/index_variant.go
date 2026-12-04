@@ -126,7 +126,8 @@ func (ix *index) putVariant(v Variant) error {
 		return err
 	}
 
-	return ix.db.Update(func(tx *bolt.Tx) error {
+	var committed int
+	err = ix.db.Update(func(tx *bolt.Tx) error {
 		variants := tx.Bucket(variantsBucket)
 		total, err := variantTotal(tx)
 		if err != nil {
@@ -175,8 +176,14 @@ func (ix *index) putVariant(v Variant) error {
 		if !existing {
 			total++
 		}
+		committed = total
 		return setVariantTotal(tx, total)
 	})
+	if err != nil {
+		return err
+	}
+	ix.publishVariantGauge(committed)
+	return nil
 }
 
 // replaceVariant swaps one identity for another atomically. It is used by
@@ -200,7 +207,8 @@ func (ix *index) replaceVariant(old, next Variant) error {
 	}
 	sameKey := bytes.Equal(oldKey, newKey)
 
-	return ix.db.Update(func(tx *bolt.Tx) error {
+	var committed int
+	err = ix.db.Update(func(tx *bolt.Tx) error {
 		variants := tx.Bucket(variantsBucket)
 		total, err := variantTotal(tx)
 		if err != nil {
@@ -301,8 +309,14 @@ func (ix *index) replaceVariant(old, next Variant) error {
 		if err := putVariantRef(tx, newKey, next.BodySHA256); err != nil {
 			return err
 		}
+		committed = total + delta
 		return setVariantTotal(tx, total+delta)
 	})
+	if err != nil {
+		return err
+	}
+	ix.publishVariantGauge(committed)
+	return nil
 }
 
 // deleteVariant is idempotent: an absent row is not an error. A corrupt row is
@@ -313,7 +327,11 @@ func (ix *index) deleteVariant(v Variant) error {
 	if err != nil {
 		return err
 	}
-	return ix.db.Update(func(tx *bolt.Tx) error {
+	var (
+		committed int
+		changed   bool
+	)
+	err = ix.db.Update(func(tx *bolt.Tx) error {
 		variants := tx.Bucket(variantsBucket)
 		previous := variants.Get(key)
 		if previous == nil {
@@ -329,7 +347,11 @@ func (ix *index) deleteVariant(v Variant) error {
 			if err := variants.Delete(key); err != nil {
 				return err
 			}
-			return setVariantTotal(tx, total-1)
+			if err := setVariantTotal(tx, total-1); err != nil {
+				return err
+			}
+			committed, changed = total-1, true
+			return nil
 		}
 		if err := variants.Delete(key); err != nil {
 			return err
@@ -337,8 +359,19 @@ func (ix *index) deleteVariant(v Variant) error {
 		if err := deleteVariantRef(tx, key, old.BodySHA256); err != nil {
 			return err
 		}
-		return setVariantTotal(tx, total-1)
+		if err := setVariantTotal(tx, total-1); err != nil {
+			return err
+		}
+		committed, changed = total-1, true
+		return nil
 	})
+	if err != nil {
+		return err
+	}
+	if changed {
+		ix.publishVariantGauge(committed)
+	}
+	return nil
 }
 
 // putVariantRef records that a variant points at a body. The key is the raw
@@ -375,16 +408,18 @@ func variantRefKey(key []byte, sha256Hex string) ([]byte, error) {
 
 // removeVariantsForBody deletes every variant that references one body. It runs
 // inside the transaction that removes the body record, so metadata can never
-// outlive its body; the counter moves in the same transaction.
-func (ix *index) removeVariantsForBody(tx *bolt.Tx, sha256Raw []byte) error {
+// outlive its body; the counter moves in the same transaction. It reports the
+// total it committed and whether it changed, so the caller can publish the
+// in-memory gauge only after the transaction commits.
+func (ix *index) removeVariantsForBody(tx *bolt.Tx, sha256Raw []byte) (total int, changed bool, err error) {
 	if len(sha256Raw) != 32 {
-		return fmt.Errorf("%w: body digest must be 32 bytes", ErrInvalidDigest)
+		return 0, false, fmt.Errorf("%w: body digest must be 32 bytes", ErrInvalidDigest)
 	}
 	refs := tx.Bucket(variantRefsBucket)
 	variants := tx.Bucket(variantsBucket)
-	total, err := variantTotal(tx)
+	total, err = variantTotal(tx)
 	if err != nil {
-		return err
+		return 0, false, err
 	}
 
 	cursor := refs.Cursor()
@@ -401,12 +436,12 @@ func (ix *index) removeVariantsForBody(tx *bolt.Tx, sha256Raw []byte) error {
 				// The row is unusable; drop it and let prune report anything it
 				// cannot interpret elsewhere.
 				if err := variants.Delete(key); err != nil {
-					return err
+					return 0, false, err
 				}
 				removed++
 			} else if raw, err := rawKey(decoded.BodySHA256); err == nil && bytes.Equal(raw, sha256Raw) {
 				if err := variants.Delete(key); err != nil {
-					return err
+					return 0, false, err
 				}
 				removed++
 			}
@@ -414,13 +449,16 @@ func (ix *index) removeVariantsForBody(tx *bolt.Tx, sha256Raw []byte) error {
 			// remove only the reference and leave the live variant alone.
 		}
 		if err := refs.Delete(ref); err != nil {
-			return err
+			return 0, false, err
 		}
 	}
-	if removed > 0 {
-		return setVariantTotal(tx, total-removed)
+	if removed == 0 {
+		return total, false, nil
 	}
-	return nil
+	if err := setVariantTotal(tx, total-removed); err != nil {
+		return 0, false, err
+	}
+	return total - removed, true, nil
 }
 
 // removeVariantsForDigest deletes every variant that names a body, in its own
@@ -431,9 +469,22 @@ func (ix *index) removeVariantsForDigest(sha256Hex string) error {
 	if err != nil {
 		return err
 	}
-	return ix.db.Update(func(tx *bolt.Tx) error {
-		return ix.removeVariantsForBody(tx, raw)
+	var (
+		committed int
+		changed   bool
+	)
+	err = ix.db.Update(func(tx *bolt.Tx) error {
+		var err error
+		committed, changed, err = ix.removeVariantsForBody(tx, raw)
+		return err
 	})
+	if err != nil {
+		return err
+	}
+	if changed {
+		ix.publishVariantGauge(committed)
+	}
+	return nil
 }
 
 // pruneDanglingVariants drops variant rows whose body record is gone, then any
@@ -444,6 +495,7 @@ func (ix *index) removeVariantsForDigest(sha256Hex string) error {
 // cannot understand, while the read and write paths self-heal.
 func (ix *index) pruneDanglingVariants() (int, error) {
 	removed := 0
+	committed := 0
 	err := ix.db.Update(func(tx *bolt.Tx) error {
 		variants := tx.Bucket(variantsBucket)
 		objects := tx.Bucket(objectsBucket)
@@ -490,6 +542,7 @@ func (ix *index) pruneDanglingVariants() (int, error) {
 			if err := setVariantTotal(tx, total-removed); err != nil {
 				return err
 			}
+			committed = total - removed
 		}
 
 		var staleRefs [][]byte
@@ -546,6 +599,9 @@ func (ix *index) pruneDanglingVariants() (int, error) {
 	})
 	if err != nil {
 		return 0, err
+	}
+	if removed > 0 {
+		ix.publishVariantGauge(committed)
 	}
 	return removed, nil
 }

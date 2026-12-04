@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"hash/fnv"
 	"io"
 	"log"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/mirror-db/mirror-db/tools/relay/hashstore"
 	"github.com/mirror-db/mirror-db/tools/relay/internal/variant"
+	"github.com/mirror-db/mirror-db/tools/relay/telemetry"
 )
 
 // Metadata prefetch (M3).
@@ -51,6 +53,16 @@ const (
 	prefetchKindNormal prefetchKind = iota
 	prefetchKindAPT
 )
+
+// telemetryKind maps the scheduler's internal kind onto the metric vocabulary.
+// The set is closed: there are exactly two kinds, and a new one must gain a
+// value in telemetry.PrefetchKind before it can be reported.
+func (k prefetchKind) telemetryKind() telemetry.PrefetchKind {
+	if k == prefetchKindAPT {
+		return telemetry.PrefetchKindAPT
+	}
+	return telemetry.PrefetchKindNormal
+}
 
 // prefetchTask is one in-memory lease. The fields below the scheduling block
 // describe the resource; the scheduler owns the rest.
@@ -101,6 +113,57 @@ type prefetchOutcome struct {
 	// generation that genuinely has none and must clear the old one.
 	etagSet bool
 	err     error
+
+	// result is the settled classification of this run, written once to the
+	// run counter. The runner sets it explicitly; nothing downstream re-derives
+	// it from the status code, the error or the schedule. A zero value means an
+	// injected runner did not classify its run, and recordResult falls back to
+	// the facts the scheduler acts on.
+	result telemetry.PrefetchResult
+	// duration is the wall-clock time the run itself took. The scheduler stamps
+	// it at the moment the goroutine starts the runner, so a wait for a free
+	// concurrency slot is never part of it.
+	duration time.Duration
+}
+
+// recordResult is the classification written to the run counter. An explicit
+// result always wins; the fallback exists only for runners (tests, fakes) that
+// predate the field, and matches exactly what the scheduler does with them.
+func (o prefetchOutcome) recordResult() telemetry.PrefetchResult {
+	switch o.result {
+	case telemetry.PrefetchResultSuccess, telemetry.PrefetchResultNotModified,
+		telemetry.PrefetchResultNotFound, telemetry.PrefetchResultNoNext,
+		telemetry.PrefetchResultError:
+		return o.result
+	}
+	switch {
+	case o.err != nil:
+		return telemetry.PrefetchResultError
+	case o.noNext:
+		return telemetry.PrefetchResultNoNext
+	default:
+		return telemetry.PrefetchResultSuccess
+	}
+}
+
+// runResult is the classification of a run whose schedule is known: a resource
+// that keeps refreshing reports the status' own result, one that receives no
+// next run reports no_next, because that is the fact the scheduler acts on.
+func runResult(noNext bool, kept telemetry.PrefetchResult) telemetry.PrefetchResult {
+	if noNext {
+		return telemetry.PrefetchResultNoNext
+	}
+	return kept
+}
+
+// prefetchObserver receives the settled accounting of one background refresh.
+// *telemetry.Provider implements it. A nil observer records nothing and leaves
+// the scheduler on exactly the same code path.
+type prefetchObserver interface {
+	// ObserveRun is called exactly once per executed run.
+	ObserveRun(kind telemetry.PrefetchKind, result telemetry.PrefetchResult, duration time.Duration)
+	// ObserveRefusal is called once per lease the task limit refused.
+	ObserveRefusal(kind telemetry.PrefetchKind)
 }
 
 type prefetchRunner func(context.Context, prefetchTask) prefetchOutcome
@@ -122,6 +185,13 @@ type prefetchScheduler struct {
 	// jitter spreads production refreshes; nil disables it, which also keeps
 	// tests that drive the injected clock deterministic.
 	jitter func(key string, window time.Duration) time.Duration
+	// since measures one run's wall-clock time. It is a seam so a test can pin
+	// the measurement window; production uses time.Since.
+	since func(time.Time) time.Duration
+
+	// observer receives per-run and per-refusal accounting. It is set once,
+	// before Start, and nil records nothing.
+	observer prefetchObserver
 
 	// ctx is canceled by Close so an in-flight background request stops instead
 	// of making shutdown wait for its own timeout.
@@ -150,12 +220,54 @@ func newPrefetchScheduler(now func() time.Time, concurrency, maxTasks int, run p
 		doneCh:      make(chan struct{}),
 		wake:        make(chan struct{}, 1),
 		now:         now,
+		since:       time.Since,
 		ctx:         ctx,
 		cancel:      cancel,
 		concurrency: concurrency,
 		maxTasks:    maxTasks,
 		run:         run,
 	}
+}
+
+// SetObserver installs the metric sink. It must be called before Start; the
+// scheduler reads the field when a run finishes or a lease is refused, and a
+// nil sink keeps every existing behaviour.
+func (p *prefetchScheduler) SetObserver(observer prefetchObserver) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.observer = observer
+	p.mu.Unlock()
+}
+
+// Snapshot reports the scheduler's in-memory state for a metrics scrape. It is
+// read-only: no lease is expired, dispatched or rescheduled, and nothing beyond
+// the lease table under p.mu is consulted. Reading the clock and walking the
+// bounded table are its only work — no storage, network or filesystem access,
+// so a scrape never becomes a load source of its own. A lease whose retention
+// already elapsed is not counted even though only dispatchDue removes it.
+func (p *prefetchScheduler) Snapshot() telemetry.PrefetchSnapshot {
+	if p == nil {
+		return telemetry.PrefetchSnapshot{}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := p.now()
+	snap := telemetry.PrefetchSnapshot{Running: int64(p.running)}
+	for _, t := range p.tasks {
+		if !now.Before(t.retainUntil) {
+			continue
+		}
+		snap.Leases++
+		// Backoff counts the tasks currently waiting out a failed retry delay,
+		// not every task that ever failed. Once nextRun arrives the delay is
+		// over: the task is queued or running, and a success clears it.
+		if t.backoff > 0 && t.nextRun.After(now) {
+			snap.Backoff++
+		}
+	}
+	return snap
 }
 
 // Start launches the scheduling loop. It is idempotent.
@@ -308,19 +420,66 @@ func (p *prefetchScheduler) dispatchDue() {
 			defer p.wg.Done()
 			ctx, cancel := context.WithTimeout(p.ctx, prefetchRunTimeout)
 			defer cancel()
-			outcome := p.run(ctx, snapshot)
+			// The measurement starts here, not when the task became due: a wait
+			// for a free concurrency slot is queueing, not refresh work.
+			started := time.Now()
+			outcome := p.safeRun(ctx, snapshot)
+			outcome.duration = p.since(started)
 			p.finish(t, outcome)
 		}()
 	}
 }
 
+// safeRun executes one background refresh and turns a runner panic into an
+// error outcome, so a broken run follows the ordinary retry path instead of
+// taking the process down with a scheduler goroutine. Last good data is
+// untouched, exactly as on any other error.
+func (p *prefetchScheduler) safeRun(ctx context.Context, task prefetchTask) (outcome prefetchOutcome) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			log.Printf("relay prefetch: refresh %q panicked: %v", task.cacheKey, recovered)
+			outcome = prefetchOutcome{
+				err:    fmt.Errorf("prefetch refresh panicked: %v", recovered),
+				result: telemetry.PrefetchResultError,
+			}
+		}
+	}()
+	return p.run(ctx, task)
+}
+
+// observePrefetchRun delivers one settled run to the sink. A panicking observer
+// is swallowed: accounting must never change a schedule.
+func observePrefetchRun(observer prefetchObserver, kind prefetchKind, outcome prefetchOutcome) {
+	if observer == nil {
+		return
+	}
+	defer func() { _ = recover() }()
+	observer.ObserveRun(kind.telemetryKind(), outcome.recordResult(), outcome.duration)
+}
+
+// observePrefetchRefusal delivers one refused lease creation.
+func observePrefetchRefusal(observer prefetchObserver, kind prefetchKind) {
+	if observer == nil {
+		return
+	}
+	defer func() { _ = recover() }()
+	observer.ObserveRefusal(kind.telemetryKind())
+}
+
 func (p *prefetchScheduler) finish(t *prefetchTask, outcome prefetchOutcome) {
 	p.mu.Lock()
+	observer := p.observer
 	// A finished run usually writes a new nextRun, which may be earlier than the
 	// moment the loop is currently sleeping until; waking it makes the wait
 	// reflect the new schedule instead of the old one.
+	//
+	// The run is recorded exactly once, for every path below, including a run
+	// whose lease expired or was retargeted while it was in flight. The record
+	// happens after the unlock: the scrape callback takes p.mu, so an observer
+	// must never be called while it is held.
 	defer func() {
 		p.mu.Unlock()
+		observePrefetchRun(observer, t.kind, outcome)
 		p.signal()
 	}()
 
@@ -407,7 +566,15 @@ func (p *prefetchScheduler) ObserveNormalVariant(m Mirror, cacheKey, relPath, cl
 	identity := relayStoredIdentity(v)
 	key := normalTaskKey(cacheKey, identity)
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	refused := false
+	// The refusal is reported after the unlock: the scrape callback takes p.mu.
+	defer func() {
+		observer := p.observer
+		p.mu.Unlock()
+		if refused {
+			observePrefetchRefusal(observer, prefetchKindNormal)
+		}
+	}()
 	defer p.signal()
 	if p.closed {
 		return false
@@ -420,6 +587,7 @@ func (p *prefetchScheduler) ObserveNormalVariant(m Mirror, cacheKey, relPath, cl
 		}
 		if len(p.tasks) >= p.maxTasks {
 			log.Printf("relay prefetch warning: task limit %d reached, refusing %q", p.maxTasks, cacheKey)
+			refused = true
 			return false
 		}
 		t = &prefetchTask{
@@ -478,7 +646,15 @@ func (p *prefetchScheduler) NoteNormalResponse(m Mirror, cacheKey, relPath, clie
 	key := normalTaskKey(cacheKey, identity)
 
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	refused := false
+	// The refusal is reported after the unlock: the scrape callback takes p.mu.
+	defer func() {
+		observer := p.observer
+		p.mu.Unlock()
+		if refused {
+			observePrefetchRefusal(observer, prefetchKindNormal)
+		}
+	}()
 	defer p.signal()
 	if p.closed {
 		return
@@ -491,6 +667,7 @@ func (p *prefetchScheduler) NoteNormalResponse(m Mirror, cacheKey, relPath, clie
 		}
 		if len(p.tasks) >= p.maxTasks {
 			log.Printf("relay prefetch warning: task limit %d reached, refusing %q", p.maxTasks, cacheKey)
+			refused = true
 			return
 		}
 		t = &prefetchTask{
@@ -544,7 +721,15 @@ func (p *prefetchScheduler) NoteAPTResponse(m Mirror, now time.Time, noStore boo
 	target, rel := aptIndexTarget(m)
 
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	refused := false
+	// The refusal is reported after the unlock: the scrape callback takes p.mu.
+	defer func() {
+		observer := p.observer
+		p.mu.Unlock()
+		if refused {
+			observePrefetchRefusal(observer, prefetchKindAPT)
+		}
+	}()
 	defer p.signal()
 	if p.closed {
 		return
@@ -554,6 +739,7 @@ func (p *prefetchScheduler) NoteAPTResponse(m Mirror, now time.Time, noStore boo
 	if t == nil {
 		if len(p.tasks) >= p.maxTasks {
 			log.Printf("relay prefetch warning: task limit %d reached, refusing apt index for %q", p.maxTasks, m.Name)
+			refused = true
 			return
 		}
 		t = &prefetchTask{
@@ -679,6 +865,10 @@ func (s *Server) notePrefetchResponse(r *http.Request, responseHeaders http.Head
 
 // runPrefetchTask is the scheduler's runner bound to this Server.
 func (s *Server) runPrefetchTask(ctx context.Context, task prefetchTask) prefetchOutcome {
+	// Attribute every byte this run reads to the background source, labelled by
+	// the mount's manifest name (never a URL or path). The counting transport
+	// does the accounting, so prefetch traffic never reaches client bytes.
+	ctx = telemetry.WithUpstreamSource(ctx, telemetry.SourcePrefetch, task.mirror.Name)
 	switch task.kind {
 	case prefetchKindAPT:
 		return s.runAPTIndexTask(ctx, task)
@@ -695,7 +885,7 @@ func (s *Server) runNormalPrefetch(ctx context.Context, task prefetchTask) prefe
 	var old *hashstore.Variant
 	variants, err := s.hashStore.Variants(ctx, task.cacheKey)
 	if err != nil {
-		return prefetchOutcome{err: err}
+		return prefetchOutcome{err: err, result: telemetry.PrefetchResultError}
 	}
 	matches := matchingVariants(variants, task.requestHeaders)
 	if len(matches) == 1 {
@@ -704,7 +894,7 @@ func (s *Server) runNormalPrefetch(ctx context.Context, task prefetchTask) prefe
 	} else if len(matches) > 1 {
 		// Ambiguity is not something a background task may resolve by picking
 		// one; leave it for a real request, which re-fetches with cleanup.
-		return prefetchOutcome{noNext: true}
+		return prefetchOutcome{noNext: true, result: telemetry.PrefetchResultNoNext}
 	}
 
 	req := s.syntheticRequest(ctx, task.mirror, task.clientPath, task.clientEscapedPath, task.rawQuery, http.MethodGet)
@@ -727,19 +917,19 @@ func (s *Server) runNormalPrefetch(ctx context.Context, task prefetchTask) prefe
 
 	out, err := s.buildUpstreamRequest(ctx, req)
 	if err != nil {
-		return prefetchOutcome{err: err}
+		return prefetchOutcome{err: err, result: telemetry.PrefetchResultError}
 	}
 	out = s.withMirrorPolicy(out, task.mirror, task.relPath)
 	resp, err := s.roundTrip(out)
 	if err != nil {
-		return prefetchOutcome{err: err}
+		return prefetchOutcome{err: err, result: telemetry.PrefetchResultError}
 	}
 	defer resp.Body.Close()
 
 	switch resp.StatusCode {
 	case http.StatusNotModified:
 		if old == nil {
-			return prefetchOutcome{err: errors.New("unexpected 304 without a stored variant")}
+			return prefetchOutcome{err: errors.New("unexpected 304 without a stored variant"), result: telemetry.PrefetchResultError}
 		}
 		next := s.revalidatedVariant(*old, resp)
 		directives := RelayDirectivesFromHeader(resp.Header)
@@ -748,17 +938,22 @@ func (s *Server) runNormalPrefetch(ctx context.Context, task prefetchTask) prefe
 				withPersistentLifetime(next.ResponseHeaders)
 			}
 			if err := s.commitVariant(ctx, next, old); err != nil {
-				return prefetchOutcome{err: err}
+				return prefetchOutcome{err: err, result: telemetry.PrefetchResultError}
 			}
 		} else {
 			s.dropVariant(*old)
 		}
-		return prefetchOutcome{next: next.ExpiresAt, noNext: !next.ExpiresAt.After(s.currentTime())}
+		noNext := !next.ExpiresAt.After(s.currentTime())
+		return prefetchOutcome{
+			next:   next.ExpiresAt,
+			noNext: noNext,
+			result: runResult(noNext, telemetry.PrefetchResultNotModified),
+		}
 	case http.StatusNotFound, http.StatusGone:
 		if old != nil {
 			s.dropVariant(*old)
 		}
-		return prefetchOutcome{noNext: true}
+		return prefetchOutcome{noNext: true, result: telemetry.PrefetchResultNotFound}
 	case http.StatusOK:
 		directives := RelayDirectivesFromHeader(resp.Header)
 		if !s.storable(resp, req, directives) {
@@ -769,7 +964,7 @@ func (s *Server) runNormalPrefetch(ctx context.Context, task prefetchTask) prefe
 				s.dropVariant(*old)
 			}
 			_, _ = io.Copy(io.Discard, resp.Body)
-			return prefetchOutcome{noNext: true}
+			return prefetchOutcome{noNext: true, result: telemetry.PrefetchResultNoNext}
 		}
 		stored, persistent := responseVariantHeaders(resp.Header, directives)
 		storedAt := s.currentTime()
@@ -782,13 +977,18 @@ func (s *Server) runNormalPrefetch(ctx context.Context, task prefetchTask) prefe
 			// The old variant is not evidence against: this response says nothing
 			// about the identity representation it did not carry.
 			_, _ = io.Copy(io.Discard, resp.Body)
-			return prefetchOutcome{next: expiresAt, noNext: !expiresAt.After(storedAt)}
+			noNext := !expiresAt.After(storedAt)
+			return prefetchOutcome{
+				next:   expiresAt,
+				noNext: noNext,
+				result: runResult(noNext, telemetry.PrefetchResultSuccess),
+			}
 		}
 		putSize := resp.ContentLength
 		budget := s.hashStore.Stats().Capacity
 		if putSize > budget {
 			_, _ = io.Copy(io.Discard, resp.Body)
-			return prefetchOutcome{noNext: true}
+			return prefetchOutcome{noNext: true, result: telemetry.PrefetchResultNoNext}
 		}
 		content, err := s.hashStore.PutExpected(ctx, resp.Body, putSize, digestPolicy.algo, digestPolicy.digest)
 		if err != nil {
@@ -797,19 +997,24 @@ func (s *Server) runNormalPrefetch(ctx context.Context, task prefetchTask) prefe
 				// budget. Retrying would download the same oversized body again
 				// on every backoff step, so stop refreshing automatically.
 				log.Printf("relay prefetch: %q exceeds the store budget; not retrying", task.cacheKey)
-				return prefetchOutcome{noNext: true}
+				return prefetchOutcome{noNext: true, result: telemetry.PrefetchResultNoNext}
 			}
-			return prefetchOutcome{err: err}
+			return prefetchOutcome{err: err, result: telemetry.PrefetchResultError}
 		}
 		next := buildVariant(task.cacheKey, stored, directives, task.requestHeaders, storedAt, expiresAt, content)
 		next.Persistent = persistent
 		if err := s.commitVariant(ctx, next, old); err != nil {
-			return prefetchOutcome{err: err}
+			return prefetchOutcome{err: err, result: telemetry.PrefetchResultError}
 		}
-		return prefetchOutcome{next: expiresAt, noNext: !expiresAt.After(s.currentTime())}
+		noNext := !expiresAt.After(s.currentTime())
+		return prefetchOutcome{
+			next:   expiresAt,
+			noNext: noNext,
+			result: runResult(noNext, telemetry.PrefetchResultSuccess),
+		}
 	default:
 		_, _ = io.Copy(io.Discard, resp.Body)
-		return prefetchOutcome{err: errors.New("prefetch refresh returned " + resp.Status)}
+		return prefetchOutcome{err: errors.New("prefetch refresh returned " + resp.Status), result: telemetry.PrefetchResultError}
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 
 	"github.com/mirror-db/mirror-db/tools/relay/activecache"
 	"github.com/mirror-db/mirror-db/tools/relay/hashstore"
+	"github.com/mirror-db/mirror-db/tools/relay/telemetry"
 )
 
 // Response disposition (ADR 0011, 0014, 0016, 0017).
@@ -154,6 +155,7 @@ func (d dispositioner) settle(w http.ResponseWriter, r *http.Request, req dispos
 	if resp == nil {
 		// No response exists to deliver or store. Answer explicitly instead of
 		// reporting a delivery that never happened.
+		requestTelemetryFrom(r.Context()).setOutcome(telemetry.OutcomeError)
 		http.Error(w, "relay: disposition without an upstream response", http.StatusBadGateway)
 		return settleDone
 	}
@@ -168,6 +170,7 @@ func (d dispositioner) settle(w http.ResponseWriter, r *http.Request, req dispos
 	if s == nil {
 		// A server-less disposition cannot decide or store; release the body and
 		// answer explicitly rather than leaking it behind a false completion.
+		requestTelemetryFrom(r.Context()).setOutcome(telemetry.OutcomeError)
 		http.Error(w, "relay: disposition without a server", http.StatusBadGateway)
 		return settleDone
 	}
@@ -194,6 +197,12 @@ func (d dispositioner) settle(w http.ResponseWriter, r *http.Request, req dispos
 	if plan == planRevalidatedMetadata {
 		s.settleRevalidatedMetadata(w, r, req, directives)
 		return settleDone
+	}
+	// A revalidation the upstream answered with a 200 is revalidated_200 whether
+	// or not the replacement is stored: the storage half of a MISS is a separate
+	// metric, and this outcome deliberately does not split on it.
+	if req.revalidated && resp.StatusCode == http.StatusOK {
+		requestTelemetryFrom(r.Context()).setOutcome(telemetry.OutcomeRevalidated200)
 	}
 	// Exactly one observation per upstream response. A 304 uses the folded
 	// metadata shape above; every other response is observed from its headers.
@@ -233,6 +242,9 @@ func (d dispositioner) settle(w http.ResponseWriter, r *http.Request, req dispos
 // from the verified body. A 304 has no body to hand off, so it never enters the
 // store, active or raw paths.
 func (s *Server) settleRevalidatedMetadata(w http.ResponseWriter, r *http.Request, req dispositionRequest, directives RelayDirectives) {
+	// The upstream confirmed the stored representation with a 304, so the answer
+	// is a local delivery of the verified bytes.
+	requestTelemetryFrom(r.Context()).setOutcome(telemetry.OutcomeRevalidated304)
 	v := *req.revalidatedFrom
 	next := s.revalidatedVariant(v, req.resp)
 	if storableMetadata(next.ResponseHeaders, directives, next.NoVary) {
@@ -274,11 +286,15 @@ func (d dispositioner) settlePolicySeed(w http.ResponseWriter, r *http.Request, 
 	if outcome != activeSeedUseEntry {
 		return outcome
 	}
-	if s.deliverImmutableActive(w, r, req.key, req.path, seed.entry, meta) {
+	// The policy path acquired this entry before its first fetch, so this really
+	// is the request's first MISS.
+	if s.deliverImmutableActive(w, r, req.key, req.path, seed.entry, meta, true) {
 		return activeSeedUseEntry
 	}
 	// The entry stays available for later readers, but this request cannot be
-	// served from it: the caller starts a fresh exchange instead.
+	// served from it: the caller starts a fresh exchange instead. The fall back
+	// reason is recorded by the active path that refused it (a read failure or a
+	// range the assembly cannot answer), so nothing is counted here.
 	return activeSeedFallback
 }
 
@@ -294,7 +310,7 @@ func (s *Server) settleOrdinary(w http.ResponseWriter, r *http.Request, req disp
 	}
 
 	if storable {
-		s.streamAndStore(w, r, resp, req.key, directives, req.old, req.cleanupAmbiguous)
+		s.streamAndStore(w, r, resp, req.key, directives, req.old, req.cleanupAmbiguous, !req.revalidated)
 		return
 	}
 	if req.old != nil {

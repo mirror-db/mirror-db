@@ -74,6 +74,10 @@ prefetch:                    # background metadata refresh; needs CACHE_DIR
   # concurrency: 4           # PREFETCH_CONCURRENCY; parallel refreshes
   # max_tasks: 4096          # PREFETCH_MAX_TASKS; in-memory leases
 
+metrics:
+  # token: ""                # METRICS_TOKEN; bearer for /.mirror-relay/metrics;
+  #                          # empty/blank serves a local 404 (endpoint disabled)
+
 acme:
   source: acme                # "acme" = DNS-01; "upstream" = sync from upstream.url; or a URL origin
   email: acme@mirror-db.net
@@ -95,6 +99,8 @@ Some have explicit names:
   [Hash content store](#hash-content-store)).
 - `PREFETCH_CONCURRENCY`, `PREFETCH_MAX_TASKS` — background refresh bounds (see
   [Metadata prefetch](#metadata-prefetch)); defaults 4 / 4096.
+- `METRICS_TOKEN` — bearer token for the scrape endpoint (see
+  [Telemetry](#telemetry)); blank leaves it disabled.
 
 ### `acme.source`
 
@@ -687,6 +693,59 @@ replayed too: a digest-addressed refresh publishes only an identity body that
 matches it, a mismatch keeps the last good variant, and a non-identity
 representation of such a path writes nothing. Tasks without a captured digest,
 including the APT and PyPI index refreshes, are unaffected.
+
+## Telemetry
+
+M4 exposes the relay's own metrics on the existing HTTPS listener. The contract
+(family list, labels, units, buckets) is frozen in
+[ADR 0020](../../docs/adr/0020-relay-telemetry.md) and
+[Relay 遥测](../../brainstorm/features/relay-telemetry.md).
+
+- **Endpoint:** `GET|HEAD https://<relay>/.mirror-relay/metrics`, Prometheus text
+  from a dedicated OpenTelemetry `MeterProvider` and private registry. The global
+  OTel provider is untouched; only one listener exists.
+- **Credential:** `metrics.token` / `METRICS_TOKEN`, independent of
+  `relay.secret_key` and the control-plane JWT. Blank/whitespace disables the
+  endpoint: it answers a local `404`. A missing or wrong `Authorization: Bearer`
+  is `401` (constant-time, no metric content); other methods are `405`. The
+  whole `/.mirror-relay` root is relay-owned, so trailing-slash, doubled-slash
+  or case-variant internal URLs are local `404`s and are never forwarded with
+  their credentials.
+- **Scrape example** — keep the token in the scraping system's environment; do
+  not paste a real token into shell history or a committed file:
+
+```bash
+# METRICS_TOKEN is set by the environment, never literal here
+curl -fsS -H "Authorization: Bearer ${METRICS_TOKEN}" \
+  https://relay.example.com/.mirror-relay/metrics
+```
+
+Prometheus uses the same bearer credential. Replace the placeholder below with
+the configured token; Prometheus does not expand environment variables here:
+
+```yaml
+scrape_configs:
+  - job_name: mirror-relay
+    scheme: https
+    metrics_path: /.mirror-relay/metrics
+    authorization:
+      type: Bearer
+      credentials: "<metrics-token>"
+    static_configs:
+      - targets: [relay.example.com]
+```
+
+Counters are process-scoped and reset on restart; gauges read in-memory state at
+scrape time (no disk or bucket I/O). Storage `capacity` is the `cache.max_size`
+LRU budget.
+Labels are a closed low-cardinality vocabulary (`mirror`, `outcome`, `reason`,
+`source`, `kind`, `result`); the manifest sync is `source=manifest` with no
+`mirror`. Background prefetch bytes never count as client traffic, and a MISS's
+`miss_stored`/`miss_unstored` is recorded after the detached publication task
+concludes, so a scrape can trail a burst.
+
+`Server.Close` shuts telemetry down last; a telemetry failure never changes a
+proxy response.
 
 ## `relay prune` — offline cache cleanup
 

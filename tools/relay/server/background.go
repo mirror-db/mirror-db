@@ -119,37 +119,87 @@ func (s *Server) background() *bgTasks {
 	return s.bg
 }
 
-// activeCommitSet deduplicates one publication waiter per active entry. A
-// complete delivery from every reader of the same assembly would otherwise
-// schedule its own wait and its own variant commit; one entry only ever needs
-// one. The entry pointer is safe as a key: the manager keeps it alive until it
-// settles, and the waiter observes settlement rather than cache state.
-type activeCommitSet struct {
-	mu   sync.Mutex
-	seen map[*activecache.Entry]struct{}
+// activeCommit is one entry's in-flight publication and URL variant commit: the
+// ownership claim and the shared conclusion are the same record. A waiter can
+// therefore never observe an ownership without its conclusion, and the owner can
+// never publish a conclusion the registry has already forgotten.
+type activeCommit struct {
+	done chan struct{}
+	once sync.Once
+
+	mu  sync.Mutex
+	err error
 }
 
-// begin registers entry and reports whether this caller now owns its waiter.
-func (c *activeCommitSet) begin(entry *activecache.Entry) bool {
+func newActiveCommit() *activeCommit { return &activeCommit{done: make(chan struct{})} }
+
+// finish publishes the conclusion exactly once. A non-nil error means the
+// publication or the URL variant commit did not succeed.
+func (c *activeCommit) finish(err error) {
+	if c == nil {
+		return
+	}
+	c.once.Do(func() {
+		c.mu.Lock()
+		c.err = err
+		c.mu.Unlock()
+		close(c.done)
+	})
+}
+
+// concluded returns the conclusion. It is only meaningful after done is closed.
+func (c *activeCommit) concluded() error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
+}
+
+// activeCommitSet deduplicates one publication waiter and URL variant commit per
+// active entry, and carries that commit's conclusion to every waiter. A complete
+// delivery from every reader of the same assembly would otherwise schedule its
+// own wait and its own variant commit; one entry only ever needs one, and a
+// request that did not own it must settle from the owner's answer. The entry
+// pointer is safe as a key: the manager keeps it alive until it settles, and the
+// waiter observes the conclusion rather than cache state.
+type activeCommitSet struct {
+	mu   sync.Mutex
+	seen map[*activecache.Entry]*activeCommit
+}
+
+// begin returns entry's commit, claiming ownership for the first caller. Claim
+// and conclusion are created in the same critical section, so there is no window
+// in which an entry is registered without a result for its waiters. A new stage
+// (the entry was released and claimed again) always gets a fresh conclusion; it
+// can never read the previous one.
+func (c *activeCommitSet) begin(entry *activecache.Entry) (*activeCommit, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.seen == nil {
-		c.seen = make(map[*activecache.Entry]struct{})
+		c.seen = make(map[*activecache.Entry]*activeCommit)
 	}
-	if _, ok := c.seen[entry]; ok {
-		return false
+	if current, ok := c.seen[entry]; ok {
+		return current, false
 	}
-	c.seen[entry] = struct{}{}
-	return true
+	current := newActiveCommit()
+	c.seen[entry] = current
+	return current, true
 }
 
-func (c *activeCommitSet) finish(entry *activecache.Entry) {
+// release drops entry's registration once the owner published its conclusion. A
+// stale caller (one whose record was already replaced) cannot remove the current
+// owner's registration.
+func (c *activeCommitSet) release(entry *activecache.Entry, commit *activeCommit) {
 	c.mu.Lock()
-	delete(c.seen, entry)
+	if current, ok := c.seen[entry]; ok && current == commit {
+		delete(c.seen, entry)
+	}
 	c.mu.Unlock()
 }
 
-// size reports the waiters currently registered. It is a test observation.
+// size reports the entries currently registered. It is a test observation.
 func (c *activeCommitSet) size() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()

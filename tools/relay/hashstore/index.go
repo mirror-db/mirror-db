@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"sort"
+	"sync/atomic"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
@@ -46,6 +47,28 @@ const recordLen = 8 + 8 + 20 // size, access sequence, sha1
 type index struct {
 	db  *bolt.DB
 	seq uint64
+	// variantGaugeValue mirrors the persisted variant total so a scrape can read
+	// it from memory. It is initialised once from the counted rows at open and
+	// then published by each variant transaction only after that transaction
+	// commits, so a failed write never moves it. It is the one field here an
+	// unlocked reader (Store.Stats) may load.
+	variantGaugeValue atomic.Int64
+}
+
+// variantGauge returns the in-memory variant total. It never reads the index.
+func (ix *index) variantGauge() int { return int(ix.variantGaugeValue.Load()) }
+
+// publishVariantGauge records the total a committed transaction left behind.
+// Callers invoke it only after their transaction returned nil; they all hold the
+// store mutex, so the publication order matches the commit order and a scrape
+// can only trail the newest commit by that instant, never see an older value
+// win. The clamp matches setVariantTotal: a damaged persisted counter that
+// underflows a delete must not surface as a negative gauge.
+func (ix *index) publishVariantGauge(total int) {
+	if total < 0 {
+		total = 0
+	}
+	ix.variantGaugeValue.Store(int64(total))
 }
 
 // indexLockTimeout bounds how long opening waits for another process that holds
@@ -58,6 +81,7 @@ func openIndex(path string) (*index, error) {
 		return nil, fmt.Errorf("open index: %w", err)
 	}
 	ix := &index{db: db}
+	initialVariants := 0
 	err = db.Update(func(tx *bolt.Tx) error {
 		for _, name := range [][]byte{objectsBucket, aliasesBucket, pendingBucket, variantsBucket, variantRefsBucket, variantMetaBucket} {
 			if _, err := tx.CreateBucketIfNotExists(name); err != nil {
@@ -66,17 +90,23 @@ func openIndex(path string) (*index, error) {
 		}
 		// Recompute the variant count on every open: it repairs drift from an
 		// older index or a manual edit, and makes the limit independent of the
-		// counter's history.
+		// counter's history. The same number seeds the in-memory gauge, so a
+		// scrape never has to count rows.
 		count, err := countVariants(tx)
 		if err != nil {
 			return err
 		}
-		return setVariantTotal(tx, count)
+		if err := setVariantTotal(tx, count); err != nil {
+			return err
+		}
+		initialVariants = count
+		return nil
 	})
 	if err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("init index: %w", err)
 	}
+	ix.publishVariantGauge(initialVariants)
 	err = db.View(func(tx *bolt.Tx) error {
 		return tx.Bucket(objectsBucket).ForEach(func(_, v []byte) error {
 			if len(v) != recordLen {
@@ -248,7 +278,11 @@ func (ix *index) remove(m objectMeta) error {
 	if err != nil {
 		return err
 	}
-	return ix.db.Update(func(tx *bolt.Tx) error {
+	var (
+		variantsTotal   int
+		variantsChanged bool
+	)
+	err = ix.db.Update(func(tx *bolt.Tx) error {
 		if err := tx.Bucket(objectsBucket).Delete(key); err != nil {
 			return err
 		}
@@ -258,8 +292,17 @@ func (ix *index) remove(m objectMeta) error {
 		// Variant metadata is meaningless once the body it names is gone. Drop it
 		// in the same transaction, so a crash cannot leave a variant pointing at
 		// a removed body.
-		return ix.removeVariantsForBody(tx, key)
+		total, changed, err := ix.removeVariantsForBody(tx, key)
+		variantsTotal, variantsChanged = total, changed
+		return err
 	})
+	if err != nil {
+		return err
+	}
+	if variantsChanged {
+		ix.publishVariantGauge(variantsTotal)
+	}
+	return nil
 }
 
 // removeAndQueue removes the record and durably records the body as pending
@@ -274,7 +317,11 @@ func (ix *index) removeAndQueue(m objectMeta) error {
 	if err != nil {
 		return err
 	}
-	return ix.db.Update(func(tx *bolt.Tx) error {
+	var (
+		variantsTotal   int
+		variantsChanged bool
+	)
+	err = ix.db.Update(func(tx *bolt.Tx) error {
 		if err := tx.Bucket(objectsBucket).Delete(key); err != nil {
 			return err
 		}
@@ -284,8 +331,17 @@ func (ix *index) removeAndQueue(m objectMeta) error {
 		if err := tx.Bucket(pendingBucket).Put(key, alias); err != nil {
 			return err
 		}
-		return ix.removeVariantsForBody(tx, key)
+		total, changed, err := ix.removeVariantsForBody(tx, key)
+		variantsTotal, variantsChanged = total, changed
+		return err
 	})
+	if err != nil {
+		return err
+	}
+	if variantsChanged {
+		ix.publishVariantGauge(variantsTotal)
+	}
+	return nil
 }
 
 func (ix *index) clearPending(sha256 string) error {

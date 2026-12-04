@@ -22,6 +22,7 @@ import (
 	"github.com/mirror-db/mirror-db/tools/relay/config"
 	"github.com/mirror-db/mirror-db/tools/relay/guard"
 	"github.com/mirror-db/mirror-db/tools/relay/hashstore"
+	"github.com/mirror-db/mirror-db/tools/relay/telemetry"
 	"golang.org/x/net/proxy"
 )
 
@@ -106,6 +107,18 @@ type Server struct {
 	// a digest-shaped run. Off unless CACHE_LOG_IMMUTABLE_MISS is explicitly true;
 	// the path is not scanned while it is off.
 	logImmutableMiss bool
+
+	// telemetry owns the metric instruments, the Prometheus exporter and the
+	// authenticated scrape endpoint. It is nil when setup failed; every method on
+	// the provider is nil-safe, so the proxy keeps serving either way.
+	telemetry *telemetry.Provider
+
+	// requestObserverOverride and upstreamObserverOverride are test seams. They
+	// let a test count settlements and upstream bytes directly instead of
+	// scraping a provider; production leaves them nil and both accessors fall
+	// back to telemetry.
+	requestObserverOverride  telemetry.RequestObserver
+	upstreamObserverOverride telemetry.UpstreamObserver
 }
 
 // mirrorsResponse matches the JSON shape from GET /api/mirrors.
@@ -173,15 +186,38 @@ func NewServer() (*Server, error) {
 		return nil, fmt.Errorf("no relay.base_domains configured")
 	}
 
+	// Telemetry is local and independent of the cache: a private registry and
+	// its own MeterProvider. A setup failure disables metrics, never the proxy.
+	// It is built before the cache because the prefetch scheduler must be handed
+	// its observer before it starts, and before the reverse proxy so the proxy's
+	// transport is the counting one from the first request. A cache startup error
+	// below shuts it down before returning, so no exporter goroutine is left
+	// behind.
+	if provider, err := telemetry.New(telemetry.Config{Token: config.GetMetricsToken()}); err != nil {
+		log.Printf("telemetry disabled: %v", err)
+	} else {
+		s.telemetry = provider
+	}
+	fail := func(err error) (*Server, error) {
+		if s.telemetry != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if closeErr := s.telemetry.Shutdown(ctx); closeErr != nil {
+				log.Printf("telemetry close: %v", closeErr)
+			}
+			cancel()
+		}
+		return nil, err
+	}
+
 	// A configured CACHE_DIR opens the content store before the routers are
 	// built, so /hash-content is registered from the first request and a bad
 	// capacity/S3 setting is a startup error.
 	if cacheCfg, err := config.GetHashStoreConfig(); err != nil {
-		return nil, err
+		return fail(err)
 	} else if cacheCfg != nil {
 		store, err := hashstore.Open(*cacheCfg)
 		if err != nil {
-			return nil, fmt.Errorf("hash content store: %w", err)
+			return fail(fmt.Errorf("hash content store: %w", err))
 		}
 		s.hashStore = store
 		kind := "local"
@@ -190,6 +226,10 @@ func NewServer() (*Server, error) {
 		}
 		log.Printf("hash content store: dir=%s backend=%s capacity=%d max_size=%d",
 			cacheCfg.Dir, kind, cacheCfg.Capacity, cacheCfg.MaxSize)
+		// The storage gauges read the in-memory stats at scrape time.
+		if s.telemetry != nil {
+			registerStoreSnapshot(s.telemetry, store)
+		}
 
 		s.prefetch = newPrefetchScheduler(
 			s.currentTime,
@@ -198,6 +238,10 @@ func NewServer() (*Server, error) {
 			s.runPrefetchTask,
 		)
 		s.prefetch.jitter = defaultPrefetchJitter
+		// The observer and the scrape-time gauges are installed before Start so
+		// no completed run can happen without accounting; a relay without
+		// telemetry keeps the same code path.
+		wirePrefetchTelemetry(s.telemetry, s.prefetch)
 		s.prefetch.Start()
 
 		// The active segment is an optimisation layered on the store: a bad
@@ -224,6 +268,10 @@ func NewServer() (*Server, error) {
 		}
 	}
 
+	// Telemetry was built before the cache so the prefetch scheduler could be
+	// handed its observer before Start; the storage gauges were registered with
+	// the store above. The reverse proxy is built last so its transport is the
+	// counting one from the first request.
 	s.proxy = s.newReverseProxy()
 
 	s.buildRouters()
@@ -238,17 +286,37 @@ func NewServer() (*Server, error) {
 	return s, nil
 }
 
+// internalRoot is the reserved control-plane prefix. Every path at the root or
+// below it is owned by the relay; an unmatched path there is a local 404 and is
+// never forwarded upstream with its Authorization header.
+const internalRoot = "/.mirror-relay"
+
 // buildRouters sets up the mux routers.
 func (s *Server) buildRouters() {
 	// --- HTTPS router (serves all traffic) ---
 	router := mux.NewRouter().SkipClean(true)
 
+	// The bare internal root is a local 404. It has no trailing slash, so the
+	// subrouter below would not see it as a subtree path.
+	router.Handle(internalRoot, http.HandlerFunc(s.handleInternalNotFound))
+
 	// Internal relay endpoints
-	relayRouter := router.PathPrefix("/.mirror-relay").Subrouter()
+	relayRouter := router.PathPrefix(internalRoot).Subrouter()
 	g := &guard.Guard{SecretKey: config.GetSecretKey()}
 	relayRouter.Handle("/cert-pack", g.Wrap(certsrv.New(CertMagicStorage())))
 	relayRouter.Handle("/mirrors", g.Wrap(http.HandlerFunc(s.handleMirrors)))
 	relayRouter.Handle("/pool", g.Wrap(http.HandlerFunc(s.handlePool)))
+	// The scrape endpoint has its own bearer token, not the JWT guard: a
+	// Prometheus config carries one static credential and must not depend on
+	// secret.key. The exact path is authenticated; the rest of the reserved
+	// prefix is owned locally and answers 404, so a stray internal URL (with its
+	// Authorization header) can never fall through to the upstream proxy.
+	relayRouter.Handle(telemetry.MetricsSubpath, http.HandlerFunc(s.handleMetrics))
+	// Everything else under the reserved prefix is a local 404: doubled slashes,
+	// known endpoints with a trailing slash, an unknown child, or a path the
+	// exact-case subrouter never matched. None of them may become an upstream
+	// request carrying a control-plane JWT or a scrape token.
+	relayRouter.PathPrefix("/").HandlerFunc(s.handleInternalNotFound)
 
 	// Speedtest endpoint
 	router.HandleFunc("/speedtest/{mb}", s.handleSpeedtest)
@@ -281,9 +349,31 @@ func (s *Server) buildRouters() {
 
 // handleRequest is the main proxy handler — replaces host and proxies.
 func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
+	// The internal control plane is a local route on the TLS listener. A
+	// plain-HTTP request for a keepHTTP mirror would otherwise be proxied here,
+	// carrying its Authorization header — a scrape token or a control-plane JWT
+	// — to the upstream. Own the whole reserved prefix locally: never forwarded,
+	// never cached. The HTTPS router matches it before this handler, so known
+	// endpoint behaviour is unchanged.
+	if internalPathOwned(r.URL.Path) {
+		w.Header().Set("Cache-Control", "no-store")
+		http.NotFound(w, r)
+		return
+	}
+
 	if !s.ready.Load() {
 		http.Error(w, "relay has no upstream manifest yet", http.StatusBadGateway)
 		return
+	}
+
+	// One recorder per request that resolved to a manifest mirror. It starts
+	// here, so the duration is the time the client waited for this resolved
+	// request, and it settles from the defer below on every exit path including
+	// a panic. A request with no mirror, no tracking, or no usable writer keeps
+	// the plain writer and allocates nothing.
+	w, r, rt := s.beginRequestTelemetry(w, r)
+	if rt != nil {
+		defer rt.finish()
 	}
 
 	// The merged policy decision is carried on the request context so both the
@@ -344,6 +434,10 @@ func (s *Server) newReverseProxy() *httputil.ReverseProxy {
 				return
 			}
 			log.Printf("upstream error for %s %s: %v", r.Method, r.URL.Redacted(), err)
+			// No usable response was produced: this is the one proxy path that
+			// records error rather than a delivery. A client cancellation above
+			// wrote nothing and keeps the path's own outcome.
+			requestTelemetryFrom(r.Context()).setOutcome(telemetry.OutcomeError)
 			http.Error(w, "upstream error", http.StatusBadGateway)
 		},
 	}
@@ -354,7 +448,21 @@ func (s *Server) newReverseProxy() *httputil.ReverseProxy {
 // Without edge selection (explicit proxy or SSH disguise) there is exactly one
 // route, so the policy list is irrelevant. With edge selection every request
 // picks its pool from the matched policy.
+//
+// Every exchange made through it is counted by the telemetry transport, which
+// labels the bytes from the request context: the reverse proxy path reads
+// source=proxy, the cache chain overwrites it with source=cache before sending.
 func (s *Server) upstreamTransport() http.RoundTripper {
+	base := s.fixedTransport()
+	if observer := s.upstreamObserver(); observer != nil {
+		return telemetry.NewUpstreamTransport(base, observer)
+	}
+	return base
+}
+
+// fixedTransport is the unrouted transport: an explicit route when one is
+// configured, policy routing when edge selection is on.
+func (s *Server) fixedTransport() http.RoundTripper {
 	if s.edge == nil {
 		return s.client.Transport
 	}
@@ -442,6 +550,33 @@ func (s *Server) Mirrors() ([]Mirror, error) {
 	return st.mirrors, nil
 }
 
+// handleMetrics serves the authenticated Prometheus scrape endpoint. The
+// provider's handler owns the token check and the unconfigured 404; with no
+// provider at all the route still answers locally instead of reaching upstream.
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	s.telemetry.MetricsHandler().ServeHTTP(w, r)
+}
+
+// handleInternalNotFound owns every unmatched path under the reserved internal
+// prefix. It is a deliberate local 404 for any method and any credential: only
+// the registered endpoints are served, and a trailing segment or an unknown
+// child must not turn into a proxied request carrying the caller's
+// Authorization header.
+func (s *Server) handleInternalNotFound(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	http.NotFound(w, r)
+}
+
+// internalPathOwned reports whether path is the reserved internal root or its
+// "/" subtree. The comparison is case-insensitive because the reservation is a
+// security boundary: a differently-cased path must not become an upstream
+// request carrying an Authorization header. A mirror path that merely contains
+// the same segments deeper is its own business and is never matched here.
+func internalPathOwned(path string) bool {
+	lower := strings.ToLower(path)
+	return lower == internalRoot || strings.HasPrefix(lower, internalRoot+"/")
+}
+
 // handlePool reports what the edge-selection engine currently believes, so an
 // operator can answer "why is traffic going to that IP" without guessing.
 func (s *Server) handlePool(w http.ResponseWriter, r *http.Request) {
@@ -487,6 +622,15 @@ func (s *Server) Close() {
 		if err := s.hashStore.Close(); err != nil {
 			log.Printf("hash content store close: %v", err)
 		}
+	}
+	// Telemetry goes last: nothing above may still record into instruments that
+	// have already been shut down, and a flush failure is logged, never fatal.
+	if s.telemetry != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := s.telemetry.Shutdown(ctx); err != nil {
+			log.Printf("telemetry close: %v", err)
+		}
+		cancel()
 	}
 }
 

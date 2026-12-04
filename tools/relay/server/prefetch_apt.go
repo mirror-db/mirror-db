@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/mirror-db/mirror-db/tools/relay/hashstore"
+	"github.com/mirror-db/mirror-db/tools/relay/telemetry"
 )
 
 // Normalised APT metadata index (M3).
@@ -339,13 +340,13 @@ func (s *Server) runAPTIndexTask(ctx context.Context, task prefetchTask) prefetc
 	}
 	out, err := s.buildUpstreamRequest(ctx, req)
 	if err != nil {
-		return prefetchOutcome{err: err}
+		return prefetchOutcome{err: err, result: telemetry.PrefetchResultError}
 	}
 	out = s.withMirrorPolicy(out, task.mirror, task.relPath)
 
 	resp, err := s.roundTrip(out)
 	if err != nil {
-		return prefetchOutcome{err: err}
+		return prefetchOutcome{err: err, result: telemetry.PrefetchResultError}
 	}
 	defer resp.Body.Close()
 
@@ -373,15 +374,15 @@ func (s *Server) runAPTIndexTask(ctx context.Context, task prefetchTask) prefetc
 			// interval instead of spinning on a zero-length one.
 			next = now.Add(defaultAPTIndexTTL)
 		}
-		return prefetchOutcome{next: next, etag: resp.Header.Get("ETag")}
+		return prefetchOutcome{next: next, etag: resp.Header.Get("ETag"), result: telemetry.PrefetchResultNotModified}
 	case http.StatusOK:
 		data, err := readLimited(resp.Body, maxAPTIndexBytes)
 		if err != nil {
-			return prefetchOutcome{err: err}
+			return prefetchOutcome{err: err, result: telemetry.PrefetchResultError}
 		}
 		idx, err := parseAPTIndex(data, task.mirror.Name)
 		if err != nil {
-			return prefetchOutcome{err: err}
+			return prefetchOutcome{err: err, result: telemetry.PrefetchResultError}
 		}
 		// A new document is authoritative for exactly what it states; a previous
 		// 304 extension never carries over to it.
@@ -390,10 +391,10 @@ func (s *Server) runAPTIndexTask(ctx context.Context, task prefetchTask) prefetc
 		if !next.After(now) {
 			next = now.Add(defaultAPTIndexTTL)
 		}
-		return prefetchOutcome{next: next, etag: resp.Header.Get("ETag"), etagSet: true}
+		return prefetchOutcome{next: next, etag: resp.Header.Get("ETag"), etagSet: true, result: telemetry.PrefetchResultSuccess}
 	default:
 		_, _ = io.Copy(io.Discard, resp.Body)
-		return prefetchOutcome{err: fmt.Errorf("apt index returned %s", resp.Status)}
+		return prefetchOutcome{err: fmt.Errorf("apt index returned %s", resp.Status), result: telemetry.PrefetchResultError}
 	}
 }
 
