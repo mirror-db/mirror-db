@@ -2,6 +2,8 @@
 @import "tw-animate-css";
 @import "shadcn-vue/tailwind.css";
 
+@source "../../node_modules/@geektr.cloud/acrux-ui/src";
+
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {

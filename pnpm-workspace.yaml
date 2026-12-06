@@ -2,3 +2,6 @@ allowBuilds:
   esbuild: true
   sharp: true
   workerd: true
+minimumReleaseAgeExclude:
+  - '@geektr.cloud/acrux-core@0.1.1'
+  - '@geektr.cloud/acrux-ui@0.1.1'

@@ -8,6 +8,9 @@ importers:
 
   .:
     dependencies:
+      '@geektr.cloud/acrux-ui':
+        specifier: 0.1.1
+        version: 0.1.1(@standard-schema/spec@1.1.0)(hono@4.12.25)(vue-final-modal@5.0.1(@vueuse/core@15.1.0(vue@3.5.46(typescript@6.0.3)))(@vueuse/integrations@15.1.0(focus-trap@8.2.6)(qrcode@1.5.4)(vue@3.5.46(typescript@6.0.3)))(focus-trap@8.2.6)(vue-component-type-helpers@3.3.14)(vue@3.5.46(typescript@6.0.3)))(vue-router@5.6.1(@vue/compiler-sfc@3.5.46)(esbuild@0.27.3)(rolldown@1.4.0)(vite@8.0.16(@types/node@24.13.1)(esbuild@0.27.3)(jiti@2.7.0)(stylus@0.57.0(supports-color@10.2.2))(yaml@2.9.0))(vue@3.5.46(typescript@6.0.3)))(vue@3.5.46(typescript@6.0.3))
       '@hono/zod-validator':
         specifier: ^0.9.0
         version: 0.9.0(hono@4.12.25)(zod@4.4.3)
@@ -645,6 +648,25 @@ packages:
     resolution: {integrity: sha512-043dyEKD9TDSfz080YH2vobubgg+NIo/9Fw4RAl7sEMpD8Am1DNrrSTl/GpMBjyGHoD/FbJY2QLawY+HSQsEIA==}
     peerDependencies:
       vue: '>=3.3.0'
+
+  '@geektr.cloud/acrux-core@0.1.1':
+    resolution: {integrity: sha512-L6eYcbru5hsWnJSRpM0rpCTOJPhQW4IBbVfALZKufWRNxINlkdLYBkZ56Ekff2aJpGDT/KR4SG9GjSqJwDx6WQ==}
+    peerDependencies:
+      '@standard-schema/spec': ^1.0.0
+      '@vueuse/core': ^15.0.0
+      hono: ^4.0.0
+      vue: ^3.5.0
+    peerDependenciesMeta:
+      hono:
+        optional: true
+
+  '@geektr.cloud/acrux-ui@0.1.1':
+    resolution: {integrity: sha512-fiwo1aEsSbmIpmJ2qB0LbrtYEOJzVG5NFnPRvJ/mdC7acQCATXsasIes4u2HDj9Vj9tc5hMsF+4qguiUGb3zNg==}
+    engines: {node: ^22.12.0 || ^24.0.0 || >=26.0.0}
+    peerDependencies:
+      vue: ^3.5.46
+      vue-final-modal: ^5.0.1
+      vue-router: ^5.5.3
 
   '@hono/node-server@2.1.11':
     resolution: {integrity: sha512-KzKz9vl4vvr1vgLHamj+g5uonbrj5NwAdO3yzOS6cd2HjALVeOgTgeZOyAzNxejbkfOOPIcvuf/Tg8l1pEFLog==}
@@ -4337,6 +4359,32 @@ snapshots:
       '@floating-ui/dom': 1.8.0
       '@floating-ui/utils': 0.2.12
       vue: 3.5.46(typescript@6.0.3)
+
+  '@geektr.cloud/acrux-core@0.1.1(@standard-schema/spec@1.1.0)(@vueuse/core@15.1.0(vue@3.5.46(typescript@6.0.3)))(hono@4.12.25)(vue@3.5.46(typescript@6.0.3))':
+    dependencies:
+      '@standard-schema/spec': 1.1.0
+      '@vueuse/core': 15.1.0(vue@3.5.46(typescript@6.0.3))
+      vue: 3.5.46(typescript@6.0.3)
+    optionalDependencies:
+      hono: 4.12.25
+
+  '@geektr.cloud/acrux-ui@0.1.1(@standard-schema/spec@1.1.0)(hono@4.12.25)(vue-final-modal@5.0.1(@vueuse/core@15.1.0(vue@3.5.46(typescript@6.0.3)))(@vueuse/integrations@15.1.0(focus-trap@8.2.6)(qrcode@1.5.4)(vue@3.5.46(typescript@6.0.3)))(focus-trap@8.2.6)(vue-component-type-helpers@3.3.14)(vue@3.5.46(typescript@6.0.3)))(vue-router@5.6.1(@vue/compiler-sfc@3.5.46)(esbuild@0.27.3)(rolldown@1.4.0)(vite@8.0.16(@types/node@24.13.1)(esbuild@0.27.3)(jiti@2.7.0)(stylus@0.57.0(supports-color@10.2.2))(yaml@2.9.0))(vue@3.5.46(typescript@6.0.3)))(vue@3.5.46(typescript@6.0.3))':
+    dependencies:
+      '@geektr.cloud/acrux-core': 0.1.1(@standard-schema/spec@1.1.0)(@vueuse/core@15.1.0(vue@3.5.46(typescript@6.0.3)))(hono@4.12.25)(vue@3.5.46(typescript@6.0.3))
+      '@lucide/vue': 1.87.0(vue@3.5.46(typescript@6.0.3))
+      '@types/qrcode': 1.5.6
+      '@vueuse/core': 15.1.0(vue@3.5.46(typescript@6.0.3))
+      class-variance-authority: 0.7.1
+      cn: 0.5.2
+      date-fns: 4.4.0
+      qrcode: 1.5.4
+      reka-ui: 2.12.0(vue@3.5.46(typescript@6.0.3))
+      vue: 3.5.46(typescript@6.0.3)
+      vue-final-modal: 5.0.1(@vueuse/core@15.1.0(vue@3.5.46(typescript@6.0.3)))(@vueuse/integrations@15.1.0(focus-trap@8.2.6)(qrcode@1.5.4)(vue@3.5.46(typescript@6.0.3)))(focus-trap@8.2.6)(vue-component-type-helpers@3.3.14)(vue@3.5.46(typescript@6.0.3))
+      vue-router: 5.6.1(@vue/compiler-sfc@3.5.46)(esbuild@0.27.3)(rolldown@1.4.0)(vite@8.0.16(@types/node@24.13.1)(esbuild@0.27.3)(jiti@2.7.0)(stylus@0.57.0(supports-color@10.2.2))(yaml@2.9.0))(vue@3.5.46(typescript@6.0.3))
+    transitivePeerDependencies:
+      - '@standard-schema/spec'
+      - hono
 
   '@hono/node-server@2.1.11(hono@4.12.25)':
     dependencies:

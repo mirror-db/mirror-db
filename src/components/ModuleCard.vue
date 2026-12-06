@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { Component } from "vue";
 import { RouterLink } from "vue-router";
-import { Text } from "@/components/acrux-ui/base";
+import { Text } from "@geektr.cloud/acrux-ui/base";
 import { Card } from "@/components/ui/card";
 
 defineProps<{

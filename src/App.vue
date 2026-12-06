@@ -3,8 +3,8 @@ import { computed } from "vue";
 import { RouterLink, RouterView } from "vue-router";
 import { useFetch } from "@vueuse/core";
 import { apiMirrorsPath } from "@server/web-routes";
-import { Text } from "@/components/acrux-ui/base";
-import { PageDetail } from "@/components/acrux-ui/page";
+import { Text } from "@geektr.cloud/acrux-ui/base";
+import { PageDetail } from "@geektr.cloud/acrux-ui/page";
 import NotFoundPage from "@/views/NotFoundPage.vue";
 
 // Navigation may be answered by the static SPA before the Worker sees a host.

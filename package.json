@@ -15,6 +15,7 @@
 		"test:e2e": "vitest run --config vitest.e2e.config.ts"
 	},
 	"dependencies": {
+		"@geektr.cloud/acrux-ui": "0.1.1",
 		"@hono/zod-validator": "^0.9.0",
 		"@iconify-vue/selfhst": "^1.0.18",
 		"@lucide/vue": "^1.87.0",

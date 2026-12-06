@@ -9,6 +9,7 @@ export { default as Pem } from "./Pem.vue";
 export { default as Route } from "./Route.vue";
 
 export { default as CodeBlock } from "./CodeBlock.vue";
+export { default as Card } from "./Card.vue";
 export { default as CopyTag } from "./CopyTag.vue";
 export { default as Notice } from "./Notice.vue";
 export { default as QrBtn } from "./QrBtn.vue";

@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed } from "vue";
+import { Text } from "@geektr.cloud/acrux-ui/base";
+import { Notice } from "@geektr.cloud/acrux-ui/display";
+import { PageDetail } from "@geektr.cloud/acrux-ui/page";
 import { Form } from "@/components/acrux-ui/actions";
-import { Text } from "@/components/acrux-ui/base";
-import { Card, CodeBlock, Notice } from "@/components/acrux-ui/display";
+import { Card, CodeBlock } from "@/components/acrux-ui/display";
 import { ChoiceGroup, ChoiceItem } from "@/components/acrux-ui/fields";
-import { PageDetail } from "@/components/acrux-ui/page";
 import {
   FieldDescription,
   FieldLabel,

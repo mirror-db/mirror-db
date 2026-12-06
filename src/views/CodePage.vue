@@ -3,7 +3,7 @@ import { computed } from "vue";
 import { useRoute } from "vue-router";
 import { useFetch } from "@vueuse/core";
 import { webRoutes } from "@server/web-routes";
-import { PageDetail } from "@/components/acrux-ui/page";
+import { PageDetail } from "@geektr.cloud/acrux-ui/page";
 import { CodeBlock } from "@/components/acrux-ui/display";
 
 const route = useRoute();

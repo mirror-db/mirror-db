@@ -4,13 +4,15 @@ Multi-registry OCI and package mirror on Cloudflare Workers, with a Vue SPA for 
 
 ## Frontend development
 
-Acrux UI is consumed as editable source through the shadcn-vue registry. `components.json` configures the `@acrux` namespace and the standard `src/components/acrux-ui/` + `src/components/ui/` layout. Refresh the installed groups with:
+Acrux UI is consumed through its npm source package and the shadcn-vue registry. Shared components come from `@geektr.cloud/acrux-ui/*`; project extensions that are not yet published remain editable registry source under `src/components/acrux-ui/`. `components.json` configures the `@acrux` namespace and the standard `src/components/acrux-ui/` + `src/components/ui/` layout.
+
+Refresh registry components selectively and merge local extensions instead of overwriting the whole group:
 
 ```sh
-pnpm exec shadcn-vue add @acrux/base @acrux/display @acrux/page --overwrite --yes
+pnpx shadcn-vue add @acrux/base @acrux/display @acrux/page
 ```
 
-The application imports their public barrels through `@/components/acrux-ui/*`; no adjacent Acrux checkout or local package link is required.
+The application uses only public npm barrels or the registry source layout; no adjacent Acrux checkout or local package link is required.
 
 ```sh
 pnpm dev

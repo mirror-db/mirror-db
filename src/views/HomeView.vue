@@ -2,7 +2,7 @@
 import DebianIcon from "@iconify-vue/selfhst/debian";
 import DockerIcon from "@iconify-vue/selfhst/docker";
 import UbuntuIcon from "@iconify-vue/selfhst/ubuntu";
-import { Text } from "@/components/acrux-ui/base";
+import { Text } from "@geektr.cloud/acrux-ui/base";
 
 import ModuleCard from "@/components/ModuleCard.vue";
 import { MdbServer } from "@/config/endpoints";
