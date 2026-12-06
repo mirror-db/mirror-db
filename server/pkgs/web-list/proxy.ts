@@ -1,16 +1,15 @@
 /**
  * Unified proxy for an upstream directory-listing site (Apache/nginx autoindex).
  *
- * Exposes three access modes from the same upstream data:
- * 1. JSON API: `?format=json` on any directory path.
- * 2. Web listing: directory paths rendered via an injected `render` callback.
- * 3. WebDAV (anonymous, read-only): PROPFIND + standard GET/HEAD.
+ * Directory GETs return the JSON consumed by the SPA; `?format=json` also lets
+ * the client test a path without a trailing slash. WebDAV remains anonymous and
+ * read-only (PROPFIND plus standard GET/HEAD). Browser HTML lives in the SPA,
+ * not in this proxy.
  *
  * Usage:
  * ```ts
  * const proxy = new WebListProxy({
  *   baseURL: "http://ftp.us.debian.org/debian/",
- *   render(entries, path) { return new Response(html) },
  * });
  * // The router supplies the path within the mount separately:
  * return proxy.fetch(request, mountRelativePath);
@@ -44,12 +43,6 @@ export interface WebListSource {
 export interface WebListProxyOptions {
   /** Upstream base URL, e.g. `"http://ftp.us.debian.org/debian/"`. */
   baseURL: string;
-  /**
-   * Render structured entries into an HTML Response for the web listing mode.
-   * Receives the parsed entries and the directory path (relative, with trailing
-   * slash; root is `""`).
-   */
-  render(entries: WebListEntry[], path: string): Response | Promise<Response>;
   /** Optional: inject fetch impl (for tests / custom caching). */
   fetchImpl?: WebListFetch;
   /**
@@ -101,7 +94,6 @@ function listingFailure(error: unknown): Response {
 
 export class WebListProxy {
   private readonly fs: WebListSource;
-  private readonly render: WebListProxyOptions["render"];
   private readonly fetchHook: WebListFetchHook | undefined;
   /** The base href used in WebDAV responses (derived from upstream URL path). */
   private readonly baseHref: string;
@@ -111,7 +103,6 @@ export class WebListProxy {
       fetchImpl: opts.fetchImpl,
       parsers: opts.parsers,
     });
-    this.render = opts.render;
     this.fetchHook = opts.fetchHook;
     const href = opts.baseHref ?? "/";
     this.baseHref = href.endsWith("/") ? href : `${href}/`;
@@ -152,14 +143,14 @@ export class WebListProxy {
     const wantJson = url.searchParams.get("format") === "json";
 
     if (isDir || wantJson) {
-      return this.handleDirectory(rel, wantJson);
+      return this.handleDirectory(rel);
     }
 
     // File passthrough.
     return this.fs.fetch(rel);
   }
 
-  private async handleDirectory(rel: string, json: boolean): Promise<Response> {
+  private async handleDirectory(rel: string): Promise<Response> {
     // A trailing `/` means "this directory", so listing `2024/` must request
     // `2024/` upstream — without the slash the base join collapses it and the
     // parent is listed instead.
@@ -172,11 +163,7 @@ export class WebListProxy {
       return listingFailure(e);
     }
 
-    if (json) {
-      return Response.json({ path: rel, entries });
-    }
-
-    return this.render(entries, rel);
+    return Response.json({ path: rel, entries });
   }
 
   private async handlePropfind(request: Request, rel: string): Promise<Response> {

@@ -6,7 +6,6 @@ export type {
   WebListFetchHook,
   WebListSource,
 } from "./proxy";
-export { defaultRender } from "./render";
 export {
   parseListing,
   rowsToEntries,

@@ -403,6 +403,14 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// A browser navigation has its own upstream branch. In particular, a cached
+	// directory JSON response must not replace Cloudflare's SPA navigation
+	// fallback. Telemetry, inbound sanitising and transport policy stay shared.
+	if r.Header.Get("Sec-Fetch-Mode") == "navigate" {
+		s.proxy.ServeHTTP(w, r)
+		return
+	}
+
 	// passthrough is a pre-request decision: the response is proxy bytes,
 	// untouched. No cache lookup, no directive parsing or removal, no write.
 	if !decision.Passthrough && s.serveCache(w, r) {

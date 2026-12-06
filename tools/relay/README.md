@@ -404,8 +404,11 @@ the unit's `ReadWritePaths=` and give the service user ownership — otherwise
 ## Request cache
 
 With `CACHE_DIR` set, a `GET` or `HEAD` that resolves to a manifest mirror is
-served from the local store when possible. Only those two methods enter the
-chain; everything else is proxied untouched. Internal endpoints never resolve to
+served from the local store when possible. A request carrying
+`Sec-Fetch-Mode: navigate` instead takes a separate direct-upstream branch, so a
+cached directory JSON response cannot replace the SPA navigation fallback. Only
+those two non-navigation methods enter the chain; everything else is proxied
+untouched. Internal endpoints never resolve to
 a mirror, and `/relaytest` is skipped explicitly. A policy that resolves to
 `passthrough: true` bypasses the chain before it starts: no lookup, no write, no
 response `X-MDB-Relay` handling, no transcode. Inbound request sanitising still

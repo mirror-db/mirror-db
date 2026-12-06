@@ -3,6 +3,7 @@ import { z } from "zod";
 import { zValidator } from "@hono/zod-validator";
 import { sendScript } from "./utils";
 import { relayInfo } from "@server/relay";
+import { ociScriptHandlerRoute } from "@server/web-routes";
 
 const OciMap: [string, string][] = [
   ["docker.io", "dcr"],
@@ -77,7 +78,7 @@ ${OciMap.map(([host, sub]) => `write_host ${host} ${sub}`).join("\n")}
 
 export const regOciRoute = (h: Hono) =>
   h.get(
-    "/oci/:type",
+    ociScriptHandlerRoute,
     zValidator("param", z.object({ type: z.enum(["docker.sh", "k3s.sh", "containerd.sh"]) })),
     zValidator(
       "query",

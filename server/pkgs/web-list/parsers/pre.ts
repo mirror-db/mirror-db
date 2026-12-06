@@ -3,6 +3,7 @@ import {
   cleanName,
   cleanSize,
   cleanType,
+  isNavLink,
   type WebListEntry,
 } from "../parse";
 import type { WebListParser } from "./types";
@@ -139,16 +140,6 @@ const TRAILING_RE = /\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?\s+([\S]+)/;
 function extractSize(trailing: string): string {
   const m = TRAILING_RE.exec(trailing);
   return m ? m[1] : "";
-}
-
-function isNavLink(href: string): boolean {
-  return (
-    href.startsWith("/") ||
-    href.startsWith("?") ||
-    href.startsWith("#") ||
-    href.startsWith("..") ||
-    /^[a-z]+:\/\//i.test(href)
-  );
 }
 
 export const createPreParser = (): WebListParser => new PreParser();

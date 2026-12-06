@@ -29,12 +29,6 @@ function makeProxy(base: string, html: string) {
   return new WebListProxy({
     baseURL: base,
     fetchImpl: stubFetch(html),
-    render(entries: WebListEntry[], path: string) {
-      return new Response(
-        JSON.stringify({ rendered: true, path, count: entries.length }),
-        { headers: { "content-type": "text/html" } },
-      );
-    },
   });
 }
 
@@ -71,24 +65,22 @@ describe("WebListProxy — JSON API", () => {
   });
 });
 
-// ── Web listing (render) ────────────────────────────────────────────────────
+// ── Directory data ──────────────────────────────────────────────────────────
 
-describe("WebListProxy — Web listing", () => {
+describe("WebListProxy — directory data", () => {
   const proxy = makeProxy("http://ftp.us.debian.org/debian/", debianHtml);
 
-  it("GET / calls the render callback", async () => {
+  it("GET / returns the same JSON consumed by the SPA", async () => {
     const res = await proxy.fetch(...req("http://localhost/"));
     expect(res.status).toBe(200);
     const body: any = await res.json();
-    expect(body.rendered).toBe(true);
     expect(body.path).toBe("");
-    expect(body.count).toBeGreaterThan(5);
+    expect(body.entries.length).toBeGreaterThan(5);
   });
 
-  it("GET /pool/ renders subdirectory", async () => {
+  it("GET /pool/ lists the subdirectory", async () => {
     const res = await proxy.fetch(...req("http://localhost/pool/"));
     const body: any = await res.json();
-    expect(body.rendered).toBe(true);
     expect(body.path).toBe("pool/");
   });
 
@@ -100,9 +92,6 @@ describe("WebListProxy — Web listing", () => {
         const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
         seen.push(url);
         return new Response(debianHtml, { headers: { "content-type": "text/html" } });
-      },
-      render(entries: WebListEntry[], path: string) {
-        return new Response(JSON.stringify({ rendered: true, path, count: entries.length }));
       },
     });
 
@@ -146,7 +135,6 @@ describe("WebListProxy — File passthrough", () => {
     );
     const proxy = new WebListProxy({
       baseURL: `https://web-list-security.invalid/${Math.random()}/`,
-      render: () => new Response("unused"),
     });
 
     try {
@@ -214,7 +202,6 @@ describe("WebListProxy — WebDAV", () => {
       baseURL: "http://ftp.us.debian.org/debian/",
       baseHref: "/debian-cd/",
       fetchImpl: stubFetch(debianHtml),
-      render: () => new Response("unused"),
     });
     const [request] = req(
       "https://mirs.uk/debian-cd/dists/?format=not-json",
@@ -253,12 +240,12 @@ describe("WebListProxy — listing recognition", () => {
     },
   ];
 
-  it("renders a recognized empty HTML listing", async () => {
+  it("returns a recognized empty listing to the SPA data request", async () => {
     const proxy = makeProxy("https://empty.invalid/", recognizedEmpty);
     const res = await proxy.fetch(...req("http://localhost/"));
 
     expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ rendered: true, count: 0 });
+    expect(await res.json()).toEqual({ path: "", entries: [] });
   });
 
   it("returns an empty entries array for a recognized empty JSON listing", async () => {
@@ -324,9 +311,6 @@ describe("WebListProxy — upstream without a listing", () => {
     new WebListProxy({
       baseURL: "https://no-autoindex.invalid/files/",
       fetchImpl: async () => new Response("nope", { status }),
-      render() {
-        return new Response("should not render");
-      },
     });
 
   it("answers 404 when the upstream has no directory listing", async () => {
@@ -358,9 +342,6 @@ describe("WebListProxy — upstream without a listing", () => {
       fetchImpl: async () => {
         throw new TypeError("network down");
       },
-      render() {
-        return new Response("");
-      },
     });
     expect((await proxy.fetch(...req("http://localhost/"))).status).toBe(502);
   });
@@ -378,9 +359,6 @@ describe("WebListProxy — fetchHook", () => {
     const proxy = new WebListProxy({
       baseURL: "http://ftp.us.debian.org/debian/",
       fetchImpl: stubFetch(debianHtml),
-      render(entries, path) {
-        return new Response("default render");
-      },
       fetchHook(path, _request) {
         if (path === "special") {
           return new Response("hooked!", { status: 299 });
@@ -404,7 +382,6 @@ describe("WebListProxy — fetchHook", () => {
     const proxy = new WebListProxy({
       baseURL: "http://ftp.us.debian.org/debian/",
       fetchImpl: stubFetch(debianHtml),
-      render() { return new Response(""); },
       fetchHook(path) {
         captured = path;
         return null;
@@ -424,7 +401,6 @@ describe("WebListProxy — fetchHook", () => {
     let seenRequest: Request | undefined;
     const proxy = new WebListProxy({
       baseURL: "http://ftp.us.debian.org/debian/",
-      render: () => new Response("unused"),
       fetchHook(path, original) {
         seenPath = path;
         seenRequest = original;

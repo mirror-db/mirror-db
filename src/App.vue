@@ -1,6 +1,16 @@
 <script setup lang="ts">
+import { computed } from "vue";
 import { RouterLink, RouterView } from "vue-router";
+import { useFetch } from "@vueuse/core";
+import { apiMirrorsPath } from "@server/web-routes";
 import { Text } from "@/components/acrux-ui/base";
+import { PageDetail } from "@/components/acrux-ui/page";
+import NotFoundPage from "@/views/NotFoundPage.vue";
+
+// Navigation may be answered by the static SPA before the Worker sees a host.
+// A non-navigation HEAD preserves the front door's hostname validation.
+const { isFetching, statusCode } = useFetch(apiMirrorsPath, { method: "HEAD" });
+const unknownHost = computed(() => statusCode.value === 404);
 </script>
 
 <template>
@@ -13,18 +23,10 @@ import { Text } from "@/components/acrux-ui/base";
           </RouterLink>
         </Text>
         <nav aria-label="主导航" class="flex items-center gap-4 text-xs">
-          <RouterLink
-            to="/"
-            class="py-2 text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-            active-class="text-foreground"
-          >
+          <RouterLink to="/" class="py-2 text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring" active-class="text-foreground">
             首页
           </RouterLink>
-          <RouterLink
-            to="/about"
-            class="py-2 text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-            active-class="text-foreground"
-          >
+          <RouterLink to="/about" class="py-2 text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring" active-class="text-foreground">
             关于
           </RouterLink>
         </nav>
@@ -32,7 +34,9 @@ import { Text } from "@/components/acrux-ui/base";
     </header>
 
     <main class="min-w-0 flex-1">
-      <RouterView />
+      <NotFoundPage v-if="unknownHost" kind="host" />
+      <PageDetail v-else-if="isFetching" title="MirrorDB" loading />
+      <RouterView v-else />
     </main>
   </div>
 </template>

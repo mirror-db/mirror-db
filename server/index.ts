@@ -10,9 +10,11 @@ import { handleRelaytest } from "./relaytest";
 import { normalizeRelayRequest, withRelayDirectives } from "./relay-control";
 import { notFoundResponse } from "./not-found";
 import type { Mirror, MountContext } from "./types";
+import { mountSwitches } from "./web-routes";
 
-/** Client-side routes the SPA owns (see `src/router/`). */
-const SPA_ROUTES = new Set(["/", "/about", "/guide/debian", "/guide/ubuntu", "/guide/docker"]);
+// Vite emits only content-hashed files here; HTML and public files live outside.
+// Keep unhashed files out of public/assets/ to preserve this directory invariant.
+const VITE_ASSET_CACHE_CONTROL = "public, max-age=315360000, immutable";
 
 /** Mount names advertised on the 404 page, in a stable order. */
 const MOUNTS = mirrors
@@ -32,10 +34,12 @@ export default {
     const rawHost = request.headers.get("host") || url.host;
     const host = rawHost.replace(/:\d+$/, "").replace(/\.$/, "").toLowerCase();
     if (!host) return notFound(request);
-    if (host !== env.BASE_DOMAIN && !host.endsWith(`.${env.BASE_DOMAIN}`)) {
+    // Loopback is the bare host for local Vite/Wrangler data requests.
+    const loopback = host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+    if (!loopback && host !== env.BASE_DOMAIN && !host.endsWith(`.${env.BASE_DOMAIN}`)) {
       return notFound(request);
     }
-    const subdomain = host === env.BASE_DOMAIN
+    const subdomain = loopback || host === env.BASE_DOMAIN
       ? "@"
       : host.slice(0, -(env.BASE_DOMAIN.length + 1));
 
@@ -53,8 +57,8 @@ export default {
     // Path-routed mounts on the bare domain.
     const [, firstSeg, ...rest] = url.pathname.split("/");
 
-    if (firstSeg === "speedtest") return handleSpeedtest(request, rest[0]);
-    if (firstSeg === "relaytest") return handleRelaytest(request, rest[0]);
+    if (firstSeg === mountSwitches.speedtest) return handleSpeedtest(request, rest[0]);
+    if (firstSeg === mountSwitches.relaytest) return handleRelaytest(request, rest[0]);
 
     const pathMirror = firstSeg && mirrorsByPath.get(firstSeg);
     if (pathMirror) {
@@ -62,17 +66,15 @@ export default {
     }
 
     if (firstSeg === "") return serveStatic(request);
-    if (firstSeg === "keys") return keys.fetch(request);
-    if (firstSeg === "api") return api.fetch(request);
-    if (firstSeg === "scripts") return scripts.fetch(request);
-    if (firstSeg === "conf") return conf.fetch(request);
+    if (firstSeg === mountSwitches.keys) return keys.fetch(request);
+    if (firstSeg === mountSwitches.api) return api.fetch(request);
+    if (firstSeg === mountSwitches.scripts) return scripts.fetch(request);
+    if (firstSeg === mountSwitches.conf) return conf.fetch(request);
 
-    // Static assets (favicon, /weblist/, SPA chunks) and the SPA's own routes.
-    // Anything else is a genuine miss: falling through to the SPA answered
-    // `200 text/html` for a misspelled mount, which reads as success to every
-    // script that checks the status code.
-    if (SPA_ROUTES.has(url.pathname)) return serveStatic(request);
-    return serveStaticOr404(request, url.pathname);
+    // Cloudflare serves a missing browser navigation as the SPA. A request that
+    // reaches this Worker is non-navigation traffic: existing assets may be
+    // served, but an unknown path remains a real 404 rather than a shell.
+    return serveStaticOr404(request);
   },
 } satisfies ExportedHandler<Env>;
 
@@ -93,18 +95,36 @@ export async function serveMirror(
 }
 
 const notFound = (request: Request): Response =>
-  notFoundResponse(request, { pathname: new URL(request.url).pathname, mounts: MOUNTS });
+  notFoundResponse({ pathname: new URL(request.url).pathname, mounts: MOUNTS });
+
+/** Serve an asset, marking Vite's generated asset directory as immutable. */
+async function fetchAsset(request: Request): Promise<Response> {
+  const resp = await env.ASSETS.fetch(request);
+  const { pathname } = new URL(request.url);
+  if ((!resp.ok && resp.status !== 304) || !pathname.startsWith("/assets/")) {
+    return resp;
+  }
+
+  const headers = new Headers(resp.headers);
+  headers.set("cache-control", VITE_ASSET_CACHE_CONTROL);
+  headers.delete("expires");
+  return new Response(resp.body, {
+    status: resp.status,
+    statusText: resp.statusText,
+    headers,
+  });
+}
 
 /** Serve from the static assets binding, falling back to the SPA shell. */
 async function serveStatic(request: Request): Promise<Response> {
-  const resp = await env.ASSETS.fetch(request);
+  const resp = await fetchAsset(request);
   if (resp.status !== 404) return resp;
   return env.ASSETS.fetch("http://mirs.uk/index.html");
 }
 
 /** Serve a static asset if one exists, otherwise 404. */
-async function serveStaticOr404(request: Request, pathname: string): Promise<Response> {
-  const resp = await env.ASSETS.fetch(request);
+async function serveStaticOr404(request: Request): Promise<Response> {
+  const resp = await fetchAsset(request);
   if (resp.status !== 404) return resp;
-  return notFoundResponse(request, { pathname, mounts: MOUNTS });
+  return notFound(request);
 }

@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { withRelayDirectives } from "@server/relay-control";
 
-import { aptConfigs } from "./apt-mirrors";
+import { aptConfigs } from "./apt-configs";
 import { createAptMirror } from "./apt-mirror";
 import { digestHex } from "@server/pkgs/apt/metadata";
 import { createAptProxy } from "@server/pkgs/apt/proxy";
@@ -12,24 +12,9 @@ import type { WebListFetch } from "@server/pkgs/web-list";
 
 /**
  * Snapshot-backed APT mounts, end to end: an upstream with files but no
- * directory listing still gets browsable HTML/JSON/WebDAV directories and the
+ * directory listing still gets SPA-consumable JSON/WebDAV directories and the
  * fixed `/.mdb/apt-index.json` endpoint, while files keep streaming upstream.
  */
-
-vi.mock("cloudflare:workers", () => ({
-  env: {
-    ASSETS: {
-      fetch: vi.fn(() =>
-        Promise.resolve(
-          new Response(
-            "<html><head><title><!--title--></title></head><body><!--app-html--></body></html>",
-          ),
-        ),
-      ),
-    },
-    BASE_DOMAIN: "mirs.uk",
-  },
-}));
 
 const { cachedfetchMock, ezfetchMock } = vi.hoisted(() => ({
   cachedfetchMock: vi.fn(),
@@ -149,13 +134,14 @@ describe("AptSnapshotIndex upstream paths", () => {
 });
 
 describe("snapshot APT mounts — synthetic directories", () => {
-  it("renders the mount root as HTML", async () => {
+  it("returns the mount root as JSON for the SPA", async () => {
     const mirror = await makeMirror();
     const res = await mirror.fetch(...req(""));
 
     expect(res.status).toBe(200);
-    expect(res.headers.get("content-type")).toContain("text/html");
-    expect(await res.text()).toContain("dists/");
+    expect(res.headers.get("content-type")).toContain("application/json");
+    const body: any = await res.json();
+    expect(body.entries.map((entry: any) => entry.name)).toContain("dists");
   });
 
   it("answers the JSON mode at every level", async () => {

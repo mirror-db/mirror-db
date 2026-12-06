@@ -20,22 +20,26 @@ split's remaining segments, while a subdomain mount receives its full path minus
 the URL's structural leading slash. Mirrors consume the original request plus
 this context instead of stripping their own prefix again.
 
-- [server/index.ts](server/index.ts) — entry. Parses subdomain from host header.
-  Subdomain mirror wins; on bare `@` splits pathname, looks up first segment in
-  `mirrorsByPath`, then the mount switches: `/speedtest/`, `/relaytest/`,
-  `/keys/`, `/api/`, `/scripts/`, `/conf/`. `serveMirror` passes the original
-  request and resolved mount context to the mirror; every response then goes
-  through the shared relay-control middleware
+- [server/index.ts](server/index.ts) — entry. Cloudflare serves existing assets
+  first (`run_worker_first: false`); a missing browser navigation receives the
+  root SPA (`not_found_handling: "single-page-application"`). Non-navigation
+  requests to Worker-owned prefixes reach their handlers. A completely unknown
+  path deliberately has no HTTP-404 contract: it may receive the SPA even without
+  a navigation header, and the Vue 404 is sufficient. The Worker parses the host,
+  resolves a subdomain mirror first, then a path mirror or one of the switches
+  from [server/web-routes.ts](server/web-routes.ts). `serveMirror` passes the
+  original request and resolved mount context to the mirror; every response then
+  goes through the shared relay-control middleware
   ([server/relay-control.ts](server/relay-control.ts)). Inbound requests are
   normalised first: a request without a valid `X-MDB-Relay-Host` loses any
   `X-MDB-Relay` request header, so a direct client cannot inject response
-  control. Everything else is a static asset or a **real 404** — the SPA
-  shell is only served for `/`, `/about`, `/guide/debian`, `/guide/ubuntu` and
-  `/guide/docker` (the routes `src/router/` owns).
-  An unknown first segment must never fall through to the SPA: a 404 page
-  ([server/not-found.ts](server/not-found.ts)) answers in two flavours —
-  HTML + countdown redirect home for a browser, plain text + the mount list for
-  everything else. A typo in a package manager config has to look like a typo.
+  control. An unknown non-navigation path is a real plain-text 404 from
+  [server/not-found.ts](server/not-found.ts); browser 404s belong to Vue Router.
+  The SPA checks an unknown host through `HEAD /api/mirrors`; only that host 404
+  starts the five-second, locale-selected external redirect (ADR 0021).
+  `server/web-routes.ts` is also the SPA's route source: fixed pages and Hono
+  patterns are shared, and directory routes derive from the APT/WebList configs.
+  Hashed `/assets/*` receive ten-year immutable caching from `public/_headers`.
 - [server/mirrors/index.ts](server/mirrors/index.ts) — aggregates every mirror
   into `mirrors` array plus lookups: `mirrorsBySubdomain`, `mirrorsByName`,
   `mirrorsByPath`. Simple passthrough registries declared inline via
@@ -71,8 +75,10 @@ this context instead of stripping their own prefix again.
   supplies a browser-local refusal. This keeps the preset/query/render modules
   client-safe and OpenPGP/Worker key code out of the SPA. The guide uses the
   same registry and renderer directly; it never calls `/conf/apt`.
-  `/conf/apt/` lists registered paths as JSON, or a linked `<pre>` list for browser
-  user agents. See [ADR 0010](docs/adr/0010-explicit-apt-source-presets.md).
+  `/conf/apt/` returns registered paths as JSON to every request reaching the
+  Worker. The SPA's `AptIndexPage` fetches that same URL; preset navigation uses
+  the shared `CodePage`, which fetches the `.sources` text. See
+  [ADR 0010](docs/adr/0010-explicit-apt-source-presets.md).
 - [server/keys/index.ts](server/keys/index.ts) — Hono app at `/keys/` on the
   bare domain. Proxies common signing keys (PGP + SSH) so domestic clients fetch
   them through the mirror. See [Key proxy](#key-proxy--serverkeys) below.
@@ -81,7 +87,9 @@ this context instead of stripping their own prefix again.
   this — it signs with two certificates and publishes only one.
 - [server/scripts/](server/scripts/) — Hono app at `/scripts/` on the bare
   domain. Generates install scripts for OCI registries that return correct
-  mirror URLs based on `X-MDB-Relay-Host` header.
+  mirror URLs based on `X-MDB-Relay-Host` header. Every request reaching Hono
+  receives `text/x-shellscript`; browser navigation enters the SPA and its shared
+  `CodePage` fetches the same URL as text.
 - [server/speedtest.ts](server/speedtest.ts) — `GET /speedtest/{mb}` on bare
   domain. Streams random bytes (1–1024 MB) via `ReadableStream` +
   `crypto.getRandomValues`. Ignores `?passthrough` (Worker is always origin).
@@ -521,15 +529,20 @@ the APT mirror but reusable for any directory-listing upstream.
   and the installed format parsers into typed `WebListEntry` objects. A
   successful but unrecognized page throws `WebListError` with status 502 rather
   than masquerading as an empty directory; the proxy answers 502/no-store.
-- **`WebListProxy`** — unified request handler exposing three access modes.
-  `fetch(request, rel)` receives the original request and an explicit,
-  already-resolved relative path; it never derives that path by stripping a
-  mount from `request.url` or rebuilds an inner Request:
-  1. **JSON API**: `?format=json` on any directory → `{ path, entries }`.
-  2. **Web listing**: directory GET → injected `render(entries, path)` callback
-     (or use `defaultRender` for a minimal `<ul>` page).
-  3. **WebDAV (read-only, anonymous)**: `PROPFIND` Depth 0/1 → 207 multistatus,
-     `OPTIONS` → DAV:1. Supports Windows/macOS/Linux native mount.
+- **`WebListProxy`** — unified data/file handler. `fetch(request, rel)` receives
+  the original request and an explicit, already-resolved relative path; it never
+  derives that path by stripping a mount from `request.url` or rebuilds an inner
+  Request:
+  1. **Directory JSON**: every directory GET → `{ path, entries }`; the SPA's
+      `DirectoryListPage` requests `?format=json`, which also checks a path that
+      lacks a trailing slash.
+  2. **WebDAV (read-only, anonymous)**: `PROPFIND` Depth 0/1 → 207 multistatus,
+      `OPTIONS` → DAV:1. Supports Windows/macOS/Linux native mount.
+  Browser HTML is owned by `DirectoryListPage`, whose routes derive from
+  `directoryMounts`. Directory names navigate; file names are text. The Actions
+  column has one download-labelled popover per file, containing only small
+  text buttons that copy quoted curl/wget/four-thread axel commands. There is no
+  browser file-download or streaming-save path.
   - `fetchHook(path, request)` — optional hook to intercept requests before
     default handling (APT proxy uses this for existence enforcement + caching).
   - `baseHref` — prefix for `<D:href>` in PROPFIND responses (must match the
@@ -539,8 +552,8 @@ the APT mirror but reusable for any directory-listing upstream.
   it returns `[]` when at least one parser recognized its format, or `null` when
   none did. An empty table needs a Name plus Last modified or Size autoindex
   header; a bare `ul` has no safe empty-listing signal and is recognized only
-  after yielding a valid non-parent entry. Recognized empty listings render
-  normally in HTML/JSON and PROPFIND contains only the directory itself.
+  after yielding a valid non-parent entry. Recognized empty listings return an
+  empty JSON array and PROPFIND contains only the directory itself.
   `rowsToEntries` and the value cleaners are shared pure helpers, testable in Node.
 - **`webdav.ts`** — hand-crafted RFC 4918 class 1 responses (no XML library
   needed). `propfindResponse`, `optionsResponse`, `methodNotAllowed`.
@@ -1187,8 +1200,11 @@ themselves. There is no separate TMP_DIR.
 
 A hand-written exchange, not `httputil.ReverseProxy`: a hit must serve without
 touching upstream, and a miss must tee the body into the store while the client
-receives the same bytes. Trigger: `CACHE_DIR` set, method `GET`/`HEAD`, request
-resolves to a manifest mirror, and the merged policy did not say `passthrough`.
+receives the same bytes. `Sec-Fetch-Mode: navigate` has a separate direct-proxy
+branch before cache lookup, so a cached directory JSON can never replace the
+Worker's SPA navigation response. Other triggers: `CACHE_DIR` set, method
+`GET`/`HEAD`, request resolves to a manifest mirror, and the merged policy did
+not say `passthrough`.
 Internal endpoints never resolve to a mirror; `/relaytest` is also skipped
 explicitly. `passthrough` takes the ordinary proxy path before the cache chain:
 no lookup, no write, no *response* `X-MDB-Relay` parsing or removal, no
@@ -1792,9 +1808,11 @@ mount), and `cache.workers.test.ts` proves a `Vary` response bypasses the Worker
 Cache API instead of being stored without it. M3 adds: metadata path/hash/limit
 tests, snapshot build (index choice, by-hash verification, content dedupe,
 atomic rejection, releases and transient-vs-absent), the five snapshot mounts
-end to end (HTML/JSON/WebDAV, redirects, index ETag/304/502, `prefetch`
+end to end (JSON/WebDAV, redirects, index ETag/304/502, `prefetch`
 injection), HEAD-method forwarding through the real fetch helpers, PyPI
-conditional passthrough, and HTML/JSON escaping of hostile listing names. The
+conditional passthrough, and safe listing-name handling. The SPA round covers
+  same-URL JSON/text resources, route derivation, POSIX command quoting,
+  command-popover behavior and locale-selected unknown-host redirects. The
 path-declared directive round adds: OCI digest `200`/`206`/`304` carrying
 `immutable` plus the path `sha256`/`sha1`, `immutable` alone for another
 algorithm, nothing for a tag manifest even with a `Docker-Content-Digest`, and a

@@ -2,7 +2,7 @@
  * APT repository reverse proxy built on {@link WebListProxy}.
  *
  * The upstream listing (Apache/nginx autoindex) is served via WebListProxy's
- * three modes (JSON, web listing, WebDAV), while APT-specific intelligence
+ * JSON and WebDAV modes (the SPA owns browser HTML), while APT-specific intelligence
  * lives in the `fetchHook`:
  *   - `by-hash/<algo>/<hash>` files are served only if the hash is known, with
  *     an immutable one-year cache (the hash pins the bytes — clients self-verify);
@@ -17,11 +17,7 @@
 import { cachedfetch, ezfetch, sanitizeResponse } from "@server/pkgs/fetch";
 import { withRelayDirectives, type RelayDirective } from "@server/relay-control";
 import { contentAddressedPathFact, declarePathFact } from "@server/relay-path";
-import {
-  WebListProxy,
-  defaultRender,
-  type WebListSource,
-} from "@server/pkgs/web-list";
+import { WebListProxy, type WebListSource } from "@server/pkgs/web-list";
 
 import type { AptRepository } from "./repository";
 
@@ -73,7 +69,6 @@ export function createAptProxy(repo: AptRepository, opts?: CreateAptProxyOptions
   return new WebListProxy({
     baseURL: repo.base,
     baseHref: opts?.baseHref,
-    render: defaultRender,
     source: opts?.source,
     fetchHook(rel, request) {
       return aptFetchHook(rel, repo, request, opts);

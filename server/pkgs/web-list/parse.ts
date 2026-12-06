@@ -107,14 +107,14 @@ export function cleanName(text: string): string {
 
 // ── rowsToEntries (used by TableParser) ─────────────────────────────────────
 
-/** `href` that points outside the current dir. */
-function isNavLink(href: string): boolean {
+/** `href` that leaves the current directory or carries an unsafe scheme. */
+export function isNavLink(href: string): boolean {
   return (
     href.startsWith("/") ||
     href.startsWith("?") ||
     href.startsWith("#") ||
     href.startsWith("..") ||
-    /^[a-z]+:\/\//i.test(href)
+    /^[a-z][a-z0-9+.-]*:/i.test(href)
   );
 }
 

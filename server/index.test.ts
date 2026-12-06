@@ -6,10 +6,9 @@ import { mirrorsByPath, mirrorsBySubdomain } from "./mirrors";
 /**
  * Routing at the front door.
  *
- * The behaviour under test is what an *outer* client sees for a path that is
- * not a mount: a real 404 (browser: an HTML page with a redirect home; anything
- * else: plain text). Falling through to the SPA used to answer `200 text/html`,
- * which every script reads as success.
+ * Non-navigation requests that reach the Worker and do not resolve to a mount
+ * receive a real plain-text 404. Cloudflare's assets layer separately answers
+ * missing browser navigations with the SPA and its client-side 404.
  */
 
 const assets = {
@@ -74,6 +73,17 @@ describe("front door — host routing", () => {
     );
     expect(res.status).toBe(404);
     expect(assets.fetch).not.toHaveBeenCalled();
+  });
+
+  it("treats loopback as the bare domain for local data requests", async () => {
+    const worker = await loadWorker();
+    const res = await worker.fetch(
+      new Request("http://127.0.0.1:4173/api/mirrors", {
+        headers: { host: "127.0.0.1:4173" },
+      }) as any,
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("application/json");
   });
 
   it("rejects a host outside BASE_DOMAIN", async () => {
@@ -142,27 +152,29 @@ describe("front door — unknown paths", () => {
     expect(body).toContain("/npm/");
   });
 
-  it("answers an HTML page with a redirect home for a browser", async () => {
+  it("keeps a direct Worker miss plain-text even when its headers look like a browser", async () => {
     const worker = await loadWorker();
     const res = await worker.fetch(
       req("/goproxy/", { accept: "text/html", "user-agent": "Mozilla/5.0" }),
     );
 
+    // Production navigation is answered by the assets layer as the SPA. Any
+    // request that reaches the Worker is a data request, not an HTML render.
     expect(res.status).toBe(404);
-    expect(res.headers.get("content-type")).toContain("text/html");
-    const html = await res.text();
-    expect(html).toContain("meta http-equiv=\"refresh\"");
-    expect(html).toContain('location.replace("/")');
-    expect(html).toContain("/api/mirrors");
+    expect(res.headers.get("content-type")).toContain("text/plain");
+    expect(await res.text()).toContain("/api/mirrors");
   });
 
-  it("serves the SPA shell only on routes the client app owns", async () => {
+  it("serves the root static shell without owning a second SPA route list", async () => {
     const worker = await loadWorker();
-    for (const path of ["/", "/about", "/guide/debian", "/guide/ubuntu", "/guide/docker"]) {
-      const res = await worker.fetch(req(path, { accept: "text/html" }));
-      expect(res.status).toBe(200);
-      expect(await res.text()).toContain("<title>app</title>");
-    }
+    const res = await worker.fetch(req("/", { accept: "text/html" }));
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain("<title>app</title>");
+
+    // Other SPA paths are resolved by Cloudflare's navigation fallback. A
+    // direct non-navigation Worker request does not guess that it needs HTML.
+    const dataMiss = await worker.fetch(req("/guide/debian", { accept: "application/json" }));
+    expect(dataMiss.status).toBe(404);
   });
 
   it("keeps unknown guide paths as real 404s", async () => {
@@ -178,6 +190,54 @@ describe("front door — unknown paths", () => {
     const res = await worker.fetch(req("/favicon.ico"));
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("image/x-icon");
+    expect(res.headers.get("cache-control")).toBeNull();
+  });
+
+  it.each([
+    "/assets/main-DtKMtfQQ.js",
+    "/assets/main-BELREdL1.css",
+    "/assets/json-qhed-kSA.js",
+    "/assets/fonts/inter-Latin_Ext-Bq8j2mP0.woff2",
+  ])("caches the fingerprinted asset %s for ten years", async (path) => {
+    const worker = await loadWorker();
+    assets.fetch.mockResolvedValue(new Response("asset", {
+      headers: {
+        "cache-control": "public, max-age=0, must-revalidate",
+        etag: '"asset-etag"',
+        expires: "Thu, 01 Jan 1970 00:00:00 GMT",
+      },
+    }));
+
+    const res = await worker.fetch(req(path));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("public, max-age=315360000, immutable");
+    expect(res.headers.get("etag")).toBe('"asset-etag"');
+    expect(res.headers.has("expires")).toBe(false);
+    expect(await res.text()).toBe("asset");
+  });
+
+  it("does not make the SPA shell immutable", async () => {
+    const worker = await loadWorker();
+    assets.fetch.mockResolvedValue(new Response("<!doctype html>", {
+      headers: { "cache-control": "public, max-age=0, must-revalidate" },
+    }));
+
+    const res = await worker.fetch(req("/"));
+    expect(res.headers.get("cache-control")).toBe("public, max-age=0, must-revalidate");
+  });
+
+  it("renews the immutable lifetime on a hashed asset's 304", async () => {
+    const worker = await loadWorker();
+    assets.fetch.mockResolvedValue(new Response(null, {
+      status: 304,
+      headers: { "cache-control": "public, max-age=0, must-revalidate" },
+    }));
+
+    const res = await worker.fetch(req("/assets/main-DtKMtfQQ.js", {
+      "if-none-match": '"asset-etag"',
+    }));
+    expect(res.status).toBe(304);
+    expect(res.headers.get("cache-control")).toBe("public, max-age=315360000, immutable");
   });
 
   it("routes /conf/ to the configuration app, not the SPA", async () => {

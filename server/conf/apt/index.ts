@@ -2,7 +2,7 @@
  * `/conf/apt/` — render APT source files from explicit presets.
  *
  * Route surface:
- * - `GET /conf/apt/`               → registered paths (JSON, or linked HTML)
+ * - `GET /conf/apt/`               → registered paths (JSON for every client)
  * - `GET /conf/apt/<name>.sources` → the rendered deb822 file
  *
  * Only GET/HEAD; anything else on a known path is 405. An unknown path is a
@@ -12,6 +12,7 @@
 import { Hono } from "hono";
 
 import { relayInfo } from "@server/relay";
+import { aptHandlerRoutes } from "@server/web-routes";
 
 import { aptPresetRegistry } from "./presets";
 import { loadInlineKey } from "./keys";
@@ -19,34 +20,6 @@ import { APT_SOURCE_SUFFIX, aptSourcePath } from "./registry";
 import { AptSourceError, renderAptSource } from "./sources";
 import { AptQueryError } from "./params";
 import type { AptPresetEntry } from "./types";
-
-/** Browser user agents get the linked listing; everything else gets JSON. */
-export function isBrowserUserAgent(userAgent: string): boolean {
-  return /Mozilla|Chrome|Safari|Firefox|Edg/i.test(userAgent);
-}
-
-/** `debian-12.sources` line with a link, one per registered path. */
-export function renderAptIndexHtml(paths: string[]): string {
-  const lines = paths.map((path) => {
-    const name = path.slice(path.lastIndexOf("/") + 1);
-    return `<a href="${path}">${name}</a>`;
-  });
-  return [
-    "<!doctype html>",
-    '<html lang="en">',
-    "<head>",
-    '<meta charset="utf-8">',
-    "<title>APT sources</title>",
-    "</head>",
-    "<body>",
-    "<pre>",
-    ...lines,
-    "</pre>",
-    "</body>",
-    "</html>",
-    "",
-  ].join("\n");
-}
 
 /** JSON listing: name plus the path to fetch it from. */
 export function aptIndexJson(entries: AptPresetEntry[]) {
@@ -69,18 +42,10 @@ apt.use("*", async (c, next) => {
 });
 
 /** Registered paths, stable-sorted. Aliases are separate entries. */
-apt.get("/", (c) => {
-  const entries = aptPresetRegistry.entries();
-  const userAgent = c.req.header("user-agent") ?? "";
-  if (isBrowserUserAgent(userAgent)) {
-    const paths = entries.map((entry) => aptSourcePath(entry.name));
-    return c.html(renderAptIndexHtml(paths));
-  }
-  return c.json(aptIndexJson(entries));
-});
+apt.get(aptHandlerRoutes.index, (c) => c.json(aptIndexJson(aptPresetRegistry.entries())));
 
 /** Render one preset; query parameters override its defaults. */
-apt.get("/:file", async (c) => {
+apt.get(aptHandlerRoutes.source, async (c) => {
   const file = c.req.param("file");
   const name = file.endsWith(APT_SOURCE_SUFFIX)
     ? file.slice(0, -APT_SOURCE_SUFFIX.length)

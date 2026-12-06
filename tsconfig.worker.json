@@ -5,6 +5,7 @@
     "types": [ "./worker-configuration.d.ts","vite/client"],
     "paths": {
       "@server/*": ["./server/*"],
+      "@/*": ["./src/*"],
     },
   },
   "include": ["server"],

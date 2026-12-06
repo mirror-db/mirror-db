@@ -8,22 +8,6 @@ import type { AptRepositoryFacts } from "./repository";
 const HASH = "a".repeat(64);
 const BASE = "https://up.example/debian/";
 
-// Mock env.ASSETS for defaultRender
-vi.mock("cloudflare:workers", () => ({
-  env: {
-    ASSETS: {
-      fetch: vi.fn(() => 
-        Promise.resolve(
-          new Response(
-            "<html><head><title><!--title--></title></head><body><!--app-html--></body></html>"
-          )
-        )
-      ),
-    },
-    BASE_DOMAIN: "mirs.uk",
-  },
-}));
-
 // The proxy fetches upstream through `cachedfetch` (by-hash) or `ezfetch`
 // (mutable dists/pool files); mock both to drive responses.
 const { cachedfetchMock, ezfetchMock } = vi.hoisted(() => ({
@@ -345,14 +329,14 @@ describe("createAptProxy — cache-control", () => {
 });
 
 describe("createAptProxy — directory listing", () => {
-  it("renders root directory as HTML via defaultRender", async () => {
+  it("returns the root directory as JSON for the SPA", async () => {
     const proxy = makeProxy({ ready: true, paths: ["dists/trixie/InRelease"] });
     const res = await proxy.fetch(...get(""));
 
     expect(res.status).toBe(200);
-    expect(res.headers.get("content-type")).toContain("text/html");
-    const html = await res.text();
-    expect(html).toContain("dists/");
+    expect(res.headers.get("content-type")).toContain("application/json");
+    const body: any = await res.json();
+    expect(body.entries.map((entry: any) => entry.name)).toContain("dists");
   });
 
   it("returns JSON with ?format=json", async () => {

@@ -133,6 +133,20 @@ describe("rowsToEntries", () => {
     expect(entries.map((e) => e.name)).toEqual(["README"]);
   });
 
+  it("drops external and scripted URL schemes", () => {
+    const entries = rowsToEntries({
+      headerRows,
+      dataRows: [
+        dataRow("https://example.com/file", "external", "", ""),
+        dataRow("javascript:alert(1)", "script", "", ""),
+        dataRow("data:text/html,unsafe", "data", "", ""),
+        dataRow("mailto:user@example.com", "mail", "", ""),
+        dataRow("README", "README", "", ""),
+      ],
+    });
+    expect(entries.map((entry) => entry.name)).toEqual(["README"]);
+  });
+
   it("drops short ancillary-table rows that lack the size column", () => {
     const entries = rowsToEntries({
       headerRows,

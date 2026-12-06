@@ -61,24 +61,18 @@ describe("/conf/apt/ — listing", () => {
     expect(res.headers.get("content-type")).toContain("application/json");
   });
 
-  it("returns a linked <pre> list for browser user agents", async () => {
+  it("returns JSON to browser fetch clients instead of content-negotiating HTML", async () => {
     for (const userAgent of [
       "Mozilla/5.0 (X11; Linux x86_64)",
       "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36",
-      "Mozilla/5.0 (Macintosh) Safari/605.1.15",
       "Mozilla/5.0 Firefox/133.0",
-      "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
     ]) {
       const res = await get("/conf/apt/", { "user-agent": userAgent });
       expect(res.status).toBe(200);
-      expect(res.headers.get("content-type")).toContain("text/html");
-      const html = await res.text();
-      expect(html).toContain("<pre>");
-      expect(html).toContain(
-        '<a href="/conf/apt/debian-12.sources">debian-12.sources</a>',
-      );
-      expect(html).toContain(
-        '<a href="/conf/apt/ubuntu-jammy.sources">ubuntu-jammy.sources</a>',
+      expect(res.headers.get("content-type")).toContain("application/json");
+      const body = (await res.json()) as { sources: { path: string }[] };
+      expect(body.sources.map((source) => source.path)).toContain(
+        "/conf/apt/debian-12.sources",
       );
     }
   });

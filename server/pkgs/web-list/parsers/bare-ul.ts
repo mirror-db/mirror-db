@@ -1,4 +1,4 @@
-import { cleanName, cleanType, type WebListEntry } from "../parse";
+import { cleanName, cleanType, isNavLink, type WebListEntry } from "../parse";
 import type { WebListParser } from "./types";
 
 interface BareEntry {
@@ -81,16 +81,6 @@ export class BareUlParser implements WebListParser {
     }
     return results;
   }
-}
-
-function isNavLink(href: string): boolean {
-  return (
-    href.startsWith("/") ||
-    href.startsWith("?") ||
-    href.startsWith("#") ||
-    href.startsWith("..") ||
-    /^[a-z]+:\/\//i.test(href)
-  );
 }
 
 export const createBareUlParser = (): WebListParser => new BareUlParser();

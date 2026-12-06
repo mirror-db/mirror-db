@@ -9,12 +9,10 @@
   "main": "server/index.ts",
   "assets": {
     "binding": "ASSETS",
-    // Serve every request through the Worker first. Without this the asset
-    // layer answers `/` (and `/favicon.ico`, …) *before* the Worker runs, so
-    // `nope.mirs.uk/` returned the SPA shell with `200` on any hostname and a
-    // typo in a registry hostname looked like success. The Worker decides what
-    // a host means; assets are then fetched through `env.ASSETS`.
-    "run_worker_first": true,
+    // Existing assets are served at the edge. Missing browser navigations enter
+    // the SPA; non-navigation misses still reach the Worker for real data/404s.
+    "run_worker_first": false,
+    "not_found_handling": "single-page-application",
     "directory": "./dist"
   },
   "routes": [

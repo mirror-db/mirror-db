@@ -213,6 +213,45 @@ func writeResponse(w http.ResponseWriter, r *http.Request, status int, body stri
 
 func testMirror() Mirror { return Mirror{Name: "test", Path: "test"} }
 
+func TestNavigationBypassesRequestCache(t *testing.T) {
+	up, upSrv := startUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Sec-Fetch-Mode") == "navigate" {
+			writeResponse(w, r, http.StatusOK, "<!doctype html><title>SPA</title>", map[string]string{
+				"Content-Type":  "text/html",
+				"Cache-Control": "no-store",
+			})
+			return
+		}
+		writeResponse(w, r, http.StatusOK, `{"path":"","entries":[]}`, map[string]string{
+			"Content-Type":  "application/json",
+			"Cache-Control": "max-age=3600",
+		})
+	})
+	s, _ := newCacheServer(t, upSrv.URL, cacheServerOptions{mirrors: []Mirror{testMirror()}})
+
+	cached := cacheRequest(s, http.MethodGet, "/test/", nil)
+	if cached.Code != http.StatusOK || cached.Header().Get("Content-Type") != "application/json" {
+		t.Fatalf("seed response = %d %q", cached.Code, cached.Header().Get("Content-Type"))
+	}
+
+	navigation := cacheRequest(s, http.MethodGet, "/test/", map[string]string{"Sec-Fetch-Mode": "navigate"})
+	if navigation.Body.String() != "<!doctype html><title>SPA</title>" {
+		t.Fatalf("navigation body = %q, want upstream SPA", navigation.Body.String())
+	}
+	if got := up.lastHeader().Get("Sec-Fetch-Mode"); got != "navigate" {
+		t.Fatalf("upstream Sec-Fetch-Mode = %q", got)
+	}
+	if got := up.count(); got != 2 {
+		t.Fatalf("upstream requests after navigation = %d, want 2", got)
+	}
+
+	// The navigation neither replaces nor invalidates the data variant.
+	hit := cacheRequest(s, http.MethodGet, "/test/", nil)
+	if hit.Header().Get("Content-Type") != "application/json" || up.count() != 2 {
+		t.Fatalf("ordinary request did not retain its cache hit: type=%q upstream=%d", hit.Header().Get("Content-Type"), up.count())
+	}
+}
+
 func TestCacheFreshGetHeadAndPersistence(t *testing.T) {
 	const body = "hello world"
 	up, upSrv := startUpstream(t, func(w http.ResponseWriter, r *http.Request) {

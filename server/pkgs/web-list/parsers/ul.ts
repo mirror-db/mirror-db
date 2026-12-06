@@ -3,6 +3,7 @@ import {
   cleanName,
   cleanSize,
   cleanType,
+  isNavLink,
   type WebListEntry,
 } from "../parse";
 import type { WebListParser } from "./types";
@@ -121,16 +122,6 @@ export class UlParser implements WebListParser {
     }
     return entries;
   }
-}
-
-function isNavLink(href: string): boolean {
-  return (
-    href.startsWith("/") ||
-    href.startsWith("?") ||
-    href.startsWith("#") ||
-    href.startsWith("..") ||
-    /^[a-z]+:\/\//i.test(href)
-  );
 }
 
 export const createUlParser = (): WebListParser => new UlParser();

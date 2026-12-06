@@ -1,6 +1,7 @@
 import { fileURLToPath } from "node:url";
 
 import { defineConfig } from "vitest/config";
+import vue from "@vitejs/plugin-vue";
 
 // Two projects:
 //  - "node": the dependency-injected core (OCI/APT proxies, pure parsers) runs
@@ -12,6 +13,7 @@ export default defineConfig({
   test: {
     projects: [
       {
+        plugins: [vue()],
         test: {
           name: "node",
           environment: "node",

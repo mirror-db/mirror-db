@@ -7,8 +7,7 @@
  *   mount-relative path to upstream with shared caching + header sanitization.
  */
 
-import { WebListProxy } from "@server/pkgs/web-list/proxy";
-import { defaultRender } from "@server/pkgs/web-list/render";
+import { WebListProxy } from "@server/pkgs/web-list";
 import type { WebListParserFactory } from "@server/pkgs/web-list/parsers";
 import { upstreamProxy } from "./proxy";
 import type { Mirror } from "@server/types";
@@ -42,7 +41,6 @@ export function createWebListMirror(config: WebMirrorConfig): Mirror {
 
   const proxy = new WebListProxy({
     baseURL: config.base,
-    render: defaultRender,
     baseHref: prefix,
     parsers: config.parsers,
   });
