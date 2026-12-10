@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { HTMLAttributes } from "vue";
-import { cn } from "cn";
 import { Download } from "@lucide/vue";
+import { cn } from "cn";
 import { Button } from "../../ui/button";
 import Icon from "./Icon.vue";
 import IconBtn from "./IconBtn.vue";
@@ -29,16 +29,15 @@ const props = withDefaults(
 
 function onDownload() {
   if (props.disabled || !props.value || !props.filename) return;
-  const url = URL.createObjectURL(
-    new Blob([props.value], { type: props.mimeType }),
-  );
+  const url = URL.createObjectURL(new Blob([props.value], { type: props.mimeType }));
   const anchor = document.createElement("a");
   anchor.href = url;
   anchor.download = props.filename;
-  document.body.append(anchor);
+  anchor.hidden = true;
+  document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();
-  URL.revokeObjectURL(url);
+  window.setTimeout(() => URL.revokeObjectURL(url), 0);
 }
 </script>
 

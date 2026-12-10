@@ -5,7 +5,8 @@ import { computed } from "vue";
 import { format as formatDate, formatDistanceToNow } from "date-fns";
 import { zhCN } from "date-fns/locale/zh-CN";
 import { cn } from "cn";
-import { EmptyValue, VSeparator } from "../base";
+import { EmptyValue } from "../base";
+import { Separator } from "../../ui/separator";
 
 defineOptions({ name: "DateFormatter", inheritAttrs: false });
 
@@ -53,7 +54,7 @@ const dateString = computed(() => {
     <template v-else>
       <span>{{ dateString }}</span>
       <template v-if="additionDistance">
-        <VSeparator />
+        <Separator as="span" orientation="vertical" data-slot="v-separator" class="mx-1" />
         <span class="text-muted-foreground">{{ distance }}</span>
       </template>
     </template>

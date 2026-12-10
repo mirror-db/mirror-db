@@ -1,14 +1,14 @@
 <script setup lang="ts">
 import type { HTMLAttributes } from "vue";
 import { computed } from "vue";
-import { cn } from "cn";
-import { CopyBtn, EmptyValue, Text, VSeparator } from "../base";
+import ValueDisplay, { type ValueDisplayVariant } from "./ValueDisplay.vue";
 
 defineOptions({ name: "UUID", inheritAttrs: false });
 
 const props = withDefaults(
   defineProps<{
     value: string;
+    variant?: ValueDisplayVariant;
     copy?: boolean;
     short?: number;
     copyLabel?: string;
@@ -17,6 +17,7 @@ const props = withDefaults(
     class?: HTMLAttributes["class"];
   }>(),
   {
+    variant: "raw",
     copy: true,
     short: 12,
     copyLabel: "复制 UUID",
@@ -35,12 +36,17 @@ const shortened = computed(() => {
 </script>
 
 <template>
-  <span v-bind="$attrs" data-slot="uuid" :class="cn('inline-flex min-w-0 items-center gap-1', props.class)">
-    <Text v-if="value" variant="inlineCode" class="truncate text-xs" :title="value">{{ shortened }}</Text>
-    <EmptyValue v-else />
-    <template v-if="value && copy">
-      <VSeparator />
-      <CopyBtn :value="value" :label="copyLabel" :copied-text="copiedText" :failed-text="copyFailedText" />
-    </template>
-  </span>
+  <ValueDisplay
+    v-bind="$attrs"
+    data-slot="uuid"
+    :value="value"
+    :label="shortened"
+    :variant="variant"
+    :copy="copy"
+    :copy-label="copyLabel"
+    :copied-text="copiedText"
+    :copy-failed-text="copyFailedText"
+    :title="value"
+    :class="props.class"
+  />
 </template>

@@ -2,11 +2,7 @@
 <script setup lang="ts">
 import { useId, type HTMLAttributes } from "vue";
 import { cn } from "cn";
-import {
-  Card as ShadcnCard,
-  CardContent,
-  CardHeader,
-} from "../../ui/card";
+import { Card as ShadcnCard, CardContent, CardHeader } from "../../ui/card";
 import { Text } from "../base";
 
 defineOptions({ name: "Card", inheritAttrs: false });
@@ -30,6 +26,7 @@ const titleId = `${useId()}-card-title`;
 <template>
   <ShadcnCard
     v-bind="$attrs"
+    as="article"
     size="sm"
     :aria-labelledby="title || $slots.title ? titleId : undefined"
     :class="cn('min-w-0', props.class)"

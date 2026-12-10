@@ -97,7 +97,12 @@ const hasRetry = () => hasPageListener(instance, "retry");
     </slot>
   </div>
 
-  <div v-else :data-slot="`${name}-content`" class="min-w-0">
+  <div
+    v-else
+    :data-slot="`${name}-content`"
+    class="min-w-0"
+    :class="name === 'page-detail' ? 'flex flex-col gap-4' : undefined"
+  >
     <slot />
   </div>
 </template>

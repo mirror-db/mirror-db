@@ -1,0 +1,15 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "shadcnVue": {
+        "type": "local",
+        "command": [
+          "pnpx",
+          "shadcn-vue@latest",
+          "mcp"
+        ]
+      }
+    }
+  }
+}

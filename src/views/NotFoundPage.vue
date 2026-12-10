@@ -3,9 +3,9 @@ import { computed, onBeforeUnmount, ref } from "vue";
 import { useRoute } from "vue-router";
 import { useIntervalFn, useTitle } from "@vueuse/core";
 import { apiMirrorsPath } from "@server/web-routes";
-import { Text } from "@geektr.cloud/acrux-ui/base";
-import { Notice } from "@geektr.cloud/acrux-ui/display";
-import { PageDetail } from "@geektr.cloud/acrux-ui/page";
+import { Text } from "@/components/acrux-ui/base";
+import { Notice } from "@/components/acrux-ui/display";
+import { PageDetail } from "@/components/acrux-ui/page";
 import { unknownHostRedirect } from "@/lib/not-found";
 
 const props = withDefaults(defineProps<{ kind?: "path" | "host" }>(), { kind: "path" });

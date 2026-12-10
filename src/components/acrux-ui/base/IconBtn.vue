@@ -30,6 +30,12 @@ const props = withDefaults(
 );
 
 const isNativeButton = computed(() => !props.asChild && props.as === "button");
+const iconSize = computed<"xs" | "sm" | "md" | "lg">(() => {
+  if (props.size === "icon-xs") return "xs";
+  if (props.size === "icon-sm") return "sm";
+  if (props.size === "icon-lg") return "lg";
+  return "md";
+});
 </script>
 
 <template>
@@ -45,7 +51,7 @@ const isNativeButton = computed(() => !props.asChild && props.as === "button");
     :class="cn('cursor-pointer', props.class)"
   >
     <slot>
-      <Icon v-if="icon" :icon="icon" />
+      <Icon v-if="icon" :icon="icon" :size="iconSize" />
     </slot>
   </Button>
 </template>

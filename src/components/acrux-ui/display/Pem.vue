@@ -4,14 +4,16 @@ import type { HTMLAttributes } from "vue";
 import { computed, onBeforeUnmount, ref, useId, watch } from "vue";
 import { cn } from "cn";
 import { Download, Eye, EyeClosed } from "@lucide/vue";
-import { CopyBtn, EmptyValue, IconBtn, Text, VSeparator } from "../base";
+import { IconBtn } from "../base";
 import { pemFingerprints, type PemEncode } from "./pem";
+import ValueDisplay, { type ValueDisplayVariant } from "./ValueDisplay.vue";
 
 defineOptions({ name: "Pem", inheritAttrs: false });
 
 const props = withDefaults(
   defineProps<{
     value?: string | null;
+    variant?: ValueDisplayVariant;
     expand?: boolean;
     copy?: boolean;
     download?: string;
@@ -27,6 +29,7 @@ const props = withDefaults(
   }>(),
   {
     value: undefined,
+    variant: "raw",
     expand: false,
     copy: false,
     download: "",
@@ -112,30 +115,24 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div v-bind="$attrs" data-slot="pem" :class="cn('flex min-w-0 flex-col gap-1 text-xs', props.class)">
-    <template v-if="value">
-      <div class="inline-flex min-w-0 items-center gap-1">
-        <div class="flex min-w-0 flex-col">
-          <Text
-            v-for="(hash, index) in hashes"
-            :key="`${hash.label}-${index}`"
-            variant="inlineCode"
-            class="truncate text-xs"
-          >
-            SHA256:{{ hash.fingerprint }}
-          </Text>
-          <span v-if="fingerprintError" role="alert" class="text-destructive text-xs">
-            {{ fingerprintError }}
-          </span>
-        </div>
-        <VSeparator />
-        <CopyBtn
-          v-if="copy"
-          :value="value"
-          :label="copyLabel"
-          :copied-text="copiedText"
-          :failed-text="copyFailedText"
-        />
+  <div v-bind="$attrs" data-slot="pem" :class="cn('flex min-w-0 max-w-full flex-col gap-1 text-xs', props.class)">
+    <ValueDisplay
+      :value="value"
+      :variant="variant"
+      :copy="copy"
+      :copy-label="copyLabel"
+      :copied-text="copiedText"
+      :copy-failed-text="copyFailedText"
+    >
+      <template #default>
+        <span v-for="(hash, index) in hashes" :key="`${hash.label}-${index}`" class="block min-w-0 truncate">
+          SHA256:{{ hash.fingerprint }}
+        </span>
+        <span v-if="fingerprintError" role="alert" class="text-destructive block text-xs">
+          {{ fingerprintError }}
+        </span>
+      </template>
+      <template #actions>
         <IconBtn
           v-if="download"
           :icon="Download"
@@ -153,13 +150,12 @@ onBeforeUnmount(() => {
           class="shrink-0"
           @click="visible = !visible"
         />
-      </div>
-      <pre
-        v-if="visible"
-        :id="contentId"
-        class="bg-muted border-border overflow-x-auto border p-2 text-xs"
-      ><code class="whitespace-pre">{{ value }}</code></pre>
-    </template>
-    <EmptyValue v-else />
+      </template>
+    </ValueDisplay>
+    <pre
+      v-if="value && visible"
+      :id="contentId"
+      class="bg-muted border-border overflow-x-auto border p-2 text-xs"
+    ><code class="whitespace-pre">{{ value }}</code></pre>
   </div>
 </template>

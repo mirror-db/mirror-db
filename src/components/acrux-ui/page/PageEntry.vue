@@ -100,6 +100,8 @@ const stateListeners = () => ({
       </div>
     </header>
 
+    <slot name="toolbar" />
+
     <PageState
       v-bind="stateListeners()"
       name="page-entry"

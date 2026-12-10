@@ -2,7 +2,7 @@
 import { RouterLink } from "vue-router";
 import { useFetch } from "@vueuse/core";
 import { webRoutes } from "@server/web-routes";
-import { PageEntry } from "@geektr.cloud/acrux-ui/page";
+import { PageEntry } from "@/components/acrux-ui/page";
 import { Card } from "@/components/acrux-ui/display";
 
 interface AptIndex {

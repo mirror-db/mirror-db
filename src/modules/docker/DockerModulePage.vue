@@ -1,8 +1,7 @@
 <script setup lang="ts">
-import { Text } from "@geektr.cloud/acrux-ui/base";
-import { Notice } from "@geektr.cloud/acrux-ui/display";
-import { PageDetail } from "@geektr.cloud/acrux-ui/page";
-import { Form } from "@/components/acrux-ui/actions";
+import { Text } from "@/components/acrux-ui/base";
+import { Notice } from "@/components/acrux-ui/display";
+import { PageDetail } from "@/components/acrux-ui/page";
 import { Card, CodeBlock } from "@/components/acrux-ui/display";
 import { ChoiceGroup, ChoiceItem } from "@/components/acrux-ui/fields";
 import {
@@ -28,7 +27,7 @@ const { form, script, errorMessage, evaluating } = useDockerScript(MdbEndpoints)
     back-label="返回首页"
   >
     <div class="grid min-w-0 gap-6 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
-      <Form class="self-start" action="/guide/docker" method="get" @submit.prevent>
+      <form class="self-start" action="/guide/docker" method="get" @submit.prevent>
         <Card title="Docker 选项">
           <FieldSet>
             <FieldLegend>Daemon</FieldLegend>
@@ -64,7 +63,7 @@ const { form, script, errorMessage, evaluating } = useDockerScript(MdbEndpoints)
             </ChoiceGroup>
           </FieldSet>
         </Card>
-      </Form>
+      </form>
 
       <Card class="self-start" role="region" :aria-busy="evaluating">
         <template #title>Bash 安装脚本</template>

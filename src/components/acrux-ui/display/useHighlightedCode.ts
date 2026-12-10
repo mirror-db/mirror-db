@@ -1,5 +1,6 @@
 import type { MaybeRefOrGetter } from "vue";
 import type { CodeHighlighter, HighlightedToken } from "./code-highlight";
+import { resolveCodeLanguage } from "./code-languages";
 import { computedAsync } from "@vueuse/core";
 import { computed, toValue } from "vue";
 
@@ -9,20 +10,24 @@ interface LoadedHighlighter {
 }
 
 function plainLines(code: string): HighlightedToken[][] {
-  return code.split("\n").map((line) => line ? [{ content: line }] : []);
+  return code.split("\n").map((line) => (line ? [{ content: line }] : []));
 }
 
 /** Load a grammar reactively, then synchronously tokenize the latest value. */
 export function useHighlightedCode(
   value: MaybeRefOrGetter<string>,
   language: MaybeRefOrGetter<string | undefined>,
+  maxLength: MaybeRefOrGetter<number>,
 ) {
   const loaded = computedAsync<LoadedHighlighter | null>(async () => {
     const requested = toValue(language)?.toLowerCase();
-    if (!requested || typeof window === "undefined") return null;
+    const code = toValue(value);
+    const limit = toValue(maxLength);
+    if (!requested || !code || code.length > limit || limit <= 0 || typeof window === "undefined") return null;
+    if (!resolveCodeLanguage(requested)) return null;
 
     try {
-      // Plain CodeBlocks do not download Shiki or any grammar.
+      // Plain and oversized CodeBlocks do not download Shiki or any grammar.
       const { loadHighlighter } = await import("./code-highlight");
       const highlighter = await loadHighlighter(requested);
       return highlighter ? { language: requested, highlighter } : null;
@@ -38,7 +43,7 @@ export function useHighlightedCode(
     const requested = toValue(language)?.toLowerCase();
     const current = loaded.value;
 
-    if (!current || current.language !== requested) return plainLines(code);
+    if (!current || current.language !== requested || code.length > toValue(maxLength)) return plainLines(code);
 
     try {
       return current.highlighter.highlight(code);

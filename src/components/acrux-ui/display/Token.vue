@@ -2,16 +2,17 @@
 <script setup lang="ts">
 import type { HTMLAttributes } from "vue";
 import { computed, ref } from "vue";
-import { cn } from "cn";
 import { RotateCcw } from "@lucide/vue";
-import { CopyBtn, EmptyValue, Icon, IconBtn, Text, VSeparator } from "../base";
+import { Icon, IconBtn } from "../base";
 import { Spinner } from "../../ui/spinner";
+import ValueDisplay, { type ValueDisplayVariant } from "./ValueDisplay.vue";
 
 defineOptions({ name: "Token", inheritAttrs: false });
 
 const props = withDefaults(
   defineProps<{
     value: string;
+    variant?: ValueDisplayVariant;
     copy?: boolean;
     suffix?: number;
     prefix?: number;
@@ -26,6 +27,7 @@ const props = withDefaults(
     class?: HTMLAttributes["class"];
   }>(),
   {
+    variant: "raw",
     copy: true,
     suffix: 4,
     prefix: 0,
@@ -77,30 +79,26 @@ const rotateAriaLabel = computed(() => {
 </script>
 
 <template>
-  <span v-bind="$attrs" data-slot="token" :class="cn('inline-flex min-w-0 items-center gap-1', props.class)">
-    <Text v-if="value" variant="inlineCode" class="truncate text-xs">{{ masked }}</Text>
-    <EmptyValue v-else />
-    <template v-if="(copy && value) || onRotate">
-      <VSeparator />
-      <CopyBtn
-        v-if="copy && value"
-        :value="value"
-        :label="copyLabel"
-        :copied-text="copiedText"
-        :failed-text="copyFailedText"
-      />
-      <IconBtn
-        v-if="onRotate"
-        :aria-label="rotateAriaLabel"
-        :disabled="rotating"
-        size="icon-xs"
-        class="shrink-0"
-        @click="rotate"
-      >
+  <ValueDisplay
+    v-bind="$attrs"
+    data-slot="token"
+    :value="value"
+    :label="masked"
+    :variant="variant"
+    :copy="copy"
+    :copy-label="copyLabel"
+    :copied-text="copiedText"
+    :copy-failed-text="copyFailedText"
+    :class="props.class"
+  >
+    <template v-if="onRotate" #actions>
+      <IconBtn :aria-label="rotateAriaLabel" :disabled="rotating" size="icon-xs" class="shrink-0" @click="rotate">
         <Spinner v-if="rotating" aria-hidden="true" />
         <Icon v-else :icon="RotateCcw" />
       </IconBtn>
     </template>
-    <span v-if="rotateError" role="alert" class="text-destructive text-xs break-all">{{ rotateError }}</span>
-  </span>
+    <template #status>
+      <span v-if="rotateError" role="alert" class="text-destructive min-w-0 text-xs break-all">{{ rotateError }}</span>
+    </template>
+  </ValueDisplay>
 </template>
