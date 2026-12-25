@@ -32,6 +32,7 @@ const ThirdPartyRepos = [
     components: ["main"],
     key: "github-cli",
   },
+  { name: "helm", suites: ["any"], components: ["main"], key: "helm" },
 ];
 
 /** Codename suites of the HashiCorp repository (Debian and Ubuntu). */

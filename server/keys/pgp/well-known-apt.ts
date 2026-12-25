@@ -84,6 +84,7 @@ const WellKnownAptKeyUrl: Record<string, string | string[]> = {
   opentofu: OpenTofuKeys,
   "opentofu-repo": "https://packages.opentofu.org/opentofu/tofu/gpgkey",
   "github-cli": "https://cli.github.com/packages/githubcli-archive-keyring.gpg",
+  helm: "https://packages.buildkite.com/helm-linux/helm-debian/gpgkey",
   // Flat repository (no `dists/`): the index lives next to the packages at
   // `/stable/deb/<arch>/InRelease`, which the same key signs.
   "libnvidia-container": "https://nvidia.github.io/libnvidia-container/gpgkey",

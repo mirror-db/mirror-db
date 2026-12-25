@@ -128,6 +128,12 @@ export const aptConfigs = [
     snapshot: true,
   },
   {
+    name: "helm",
+    base: "https://packages.buildkite.com/helm-linux/helm-debian/any/",
+    suites: ["any"],
+    snapshot: true,
+  },
+  {
     name: "gitlab-runner-deb",
     base: "https://packages.gitlab.com/runner/gitlab-runner/debian/",
     suites: ["bookworm", "trixie", "forky"],

@@ -57,6 +57,12 @@ describe("repo2KeyUrl", () => {
     expect(repo2KeyUrl("pigsty")).toBe("https://repo.pigsty.io/key");
   });
 
+  it("resolves Helm's official signing key", () => {
+    expect(repo2KeyUrl("helm")).toBe(
+      "https://packages.buildkite.com/helm-linux/helm-debian/gpgkey",
+    );
+  });
+
   it("throws on unknown repo", () => {
     expect(() => repo2KeyUrl("does-not-exist")).toThrow(UnknownKeyError);
   });

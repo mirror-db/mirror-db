@@ -174,9 +174,9 @@ facts while retaining their own path grammars; policy patterns stay independent.
 - **Injection is per mirror.** `serveMirror` merges `mirror.relayDirectives`
   into whatever the upstream already sent; an existing directive always wins and
   is never overridden. Merging is keyword-deduplicated and deterministic.
-- **First batch:** the eleven `createAptMirror` mounts (`debian`,
+- **First batch:** the twelve `createAptMirror` mounts (`debian`,
   `debian-ports`, `debian-security`, `ubuntu`, `ubuntu-ports`, `mise`,
-  `syncthing-pkgs`, `hashicorp`, `opentofu`, `github-cli`,
+  `syncthing-pkgs`, `hashicorp`, `opentofu`, `github-cli`, `helm`,
   `gitlab-runner-deb`) add `no-vary`. That states an upstream fact (a path names
   its bytes regardless of request headers), not a cache policy; other mirrors
   keep ordinary `Vary` handling. The APT proxy also adds `no-store` to mutable
@@ -206,7 +206,7 @@ facts while retaining their own path grammars; policy patterns stay independent.
   The directive is added to the delivered response, never to the Worker's own
   cached copy, and is merged through `mergeRelayDirectives`, so an existing
   `no-store`/`prefetch`/`ttl` is kept.
-- **`prefetch` is opt-in per response.** The five snapshot APT mounts add it to
+- **`prefetch` is opt-in per response.** The six snapshot APT mounts add it to
   `Release`/`InRelease` only (status `200` or `304`), and PyPI adds it to the
   `/pypi/simple/` root index only (status `200` or `304`). A `Packages` index,
   a package body and a per-package PyPI page never carry it. PyPI sends a
@@ -229,8 +229,8 @@ facts while retaining their own path grammars; policy patterns stay independent.
 
 ### APT metadata snapshot — [server/mirrors/apt-mirror.ts](server/mirrors/apt-mirror.ts)
 
-Five APT mounts point at upstreams with a real archive but no autoindex
-(`syncthing-pkgs`, `hashicorp`, `mise`, `opentofu`, `github-cli`). They set
+Six APT mounts point at upstreams with a real archive but no autoindex
+(`syncthing-pkgs`, `hashicorp`, `mise`, `opentofu`, `github-cli`, `helm`). They set
 `snapshot: true` and must declare a non-empty `suites` list — there is no
 listing to discover suites from, so construction fails without one. Every other
 APT mount keeps the plain proxy path. Each mount constructs either `AptRepo`
@@ -1807,7 +1807,7 @@ and strips a direct request's `X-MDB-Relay`, mirror-directive injection adds
 mount), and `cache.workers.test.ts` proves a `Vary` response bypasses the Worker
 Cache API instead of being stored without it. M3 adds: metadata path/hash/limit
 tests, snapshot build (index choice, by-hash verification, content dedupe,
-atomic rejection, releases and transient-vs-absent), the five snapshot mounts
+atomic rejection, releases and transient-vs-absent), the six snapshot mounts
 end to end (JSON/WebDAV, redirects, index ETag/304/502, `prefetch`
 injection), HEAD-method forwarding through the real fetch helpers, PyPI
 conditional passthrough, and safe listing-name handling. The SPA round covers

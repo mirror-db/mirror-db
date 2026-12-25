@@ -21,6 +21,7 @@ const EXPECTED_APT_MIRRORS = [
   "hashicorp",
   "opentofu",
   "github-cli",
+  "helm",
   "gitlab-runner-deb",
 ];
 
@@ -222,9 +223,9 @@ describe("relay request normalization", () => {
 });
 
 describe("relay directives — APT mounts", () => {
-  it("marks all 11 createAptMirror instances `no-vary`", () => {
+  it("marks all 12 createAptMirror instances `no-vary`", () => {
     expect(aptMirrors.map((m) => m.name)).toEqual(EXPECTED_APT_MIRRORS);
-    expect(aptMirrors).toHaveLength(11);
+    expect(aptMirrors).toHaveLength(12);
     for (const mirror of aptMirrors) {
       expect(mirror.relayDirectives, mirror.name).toEqual(["no-vary"]);
     }

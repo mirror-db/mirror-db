@@ -86,7 +86,7 @@ beforeEach(() => {
 });
 
 describe("snapshot APT mounts — configuration", () => {
-  it("enables snapshots on exactly the five listing-less repositories", () => {
+  it("enables snapshots on exactly the six listing-less repositories", () => {
     const enabled = aptConfigs.filter((config) => config.snapshot).map((config) => config.name);
     expect(enabled).toEqual([
       "mise",
@@ -94,6 +94,7 @@ describe("snapshot APT mounts — configuration", () => {
       "hashicorp",
       "opentofu",
       "github-cli",
+      "helm",
     ]);
   });
 

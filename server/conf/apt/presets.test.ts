@@ -192,6 +192,23 @@ describe("third-party presets", () => {
     expect(file).toContain("Components: main\n");
     expect(file).toContain(inlineField("github-cli"));
   });
+
+  it("renders Helm with its any suite, inline key, and architecture override", async () => {
+    expect(await render("helm")).toBe(
+      [
+        "Types: deb",
+        `URIs: ${ORIGIN}/helm/`,
+        "Suites: any",
+        "Components: main",
+        "Architectures: amd64",
+        inlineField("helm"),
+        "",
+      ].join("\n"),
+    );
+    expect(await render("helm", "arch=arm64")).toContain(
+      "Architectures: arm64\n",
+    );
+  });
 });
 
 describe("HashiCorp presets", () => {
@@ -369,6 +386,7 @@ describe("catalog surface", () => {
     expect(names).toContain("debian-bookworm");
     expect(names).toContain("ubuntu-22.04");
     expect(names).toContain("ubuntu-jammy");
+    expect(names).toContain("helm");
     expect(names).toContain("gitlab-runner-debian-forky");
     expect(new Set(names).size).toBe(names.length);
   });
