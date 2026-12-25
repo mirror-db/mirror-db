@@ -80,4 +80,14 @@ export const HelmReposList: HelmRepo[] = [
     url: "https://helm.ngc.nvidia.com/nvidia",
     example_charts: ["gpu-operator", "gpu-feature-discovery", "dcgm-exporter"],
   },
+  {
+    name: "cilium",
+    url: "https://helm.cilium.io",
+    example_charts: ["cilium"],
+  },
+  {
+    name: "argo",
+    url: "https://argoproj.github.io/argo-helm",
+    example_charts: ["argo-cd", "argo-workflows", "argo-rollouts", "argo-events"],
+  },
 ];

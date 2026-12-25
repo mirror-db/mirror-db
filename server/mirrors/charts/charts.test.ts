@@ -58,6 +58,28 @@ entries:
         - https://example.com/app-1.10.tgz
 `;
 
+// Cilium publishes same-host relative chart urls; keep its seed covered through
+// the public mirror interface rather than only testing the generic keeper.
+const CILIUM_INDEX_YAML = `apiVersion: v1
+generated: "2026-01-01T00:00:00Z"
+entries:
+  cilium:
+    - name: cilium
+      version: 1.20.6
+      urls:
+        - cilium-1.20.6.tgz
+`;
+
+const ARGO_INDEX_YAML = `apiVersion: v1
+generated: "2026-01-01T00:00:00Z"
+entries:
+  argo-cd:
+    - name: argo-cd
+      version: 9.4.1
+      urls:
+        - argo-cd-9.4.1.tgz
+`;
+
 beforeEach(() => {
   vi.clearAllMocks();
   // Fresh Response per call — the keeper re-fetches the index on each refresh.
@@ -123,6 +145,74 @@ describe("charts mirror", () => {
     expect(mockEzfetch).toHaveBeenCalledWith("https://charts.gitlab.io", [
       "index.yaml",
     ]);
+  });
+
+  it("registers Cilium and mirrors its relative chart urls", async () => {
+    mockEzfetch.mockImplementation(async (url: string) =>
+      new Response(url === "https://helm.cilium.io" ? CILIUM_INDEX_YAML : INDEX_YAML),
+    );
+
+    const metadata = await charts.fetch(...makeRequest("/charts/cilium"));
+    expect(metadata.status).toBe(200);
+    expect(await metadata.json()).toMatchObject({
+      name: "cilium",
+      url: "https://helm.cilium.io",
+      example_charts: ["cilium"],
+    });
+
+    const index = await charts.fetch(...makeRequest("/charts/cilium/index.yaml"));
+    expect(index.status).toBe(200);
+    expect(mockEzfetch).toHaveBeenCalledWith("https://helm.cilium.io", ["index.yaml"]);
+    const body = await index.text();
+    const uuid = body.match(
+      /https:\/\/mirs\.uk\/charts\/cilium\/res\/([0-9a-f-]+)\/cilium-1\.20\.6\.tgz/,
+    )?.[1];
+    expect(uuid).toBeTruthy();
+
+    mockCachedfetch.mockResolvedValue(new Response("cilium-tarball"));
+    const tarball = await charts.fetch(
+      ...makeRequest(`/charts/cilium/res/${uuid}/cilium-1.20.6.tgz`),
+    );
+    expect(mockCachedfetch).toHaveBeenCalledWith(
+      "https://helm.cilium.io/cilium-1.20.6.tgz",
+    );
+    expect(await tarball.text()).toBe("cilium-tarball");
+  });
+
+  it("registers Argo and mirrors its relative chart urls", async () => {
+    mockEzfetch.mockImplementation(async (url: string) =>
+      new Response(
+        url === "https://argoproj.github.io/argo-helm" ? ARGO_INDEX_YAML : INDEX_YAML,
+      ),
+    );
+
+    const metadata = await charts.fetch(...makeRequest("/charts/argo"));
+    expect(metadata.status).toBe(200);
+    expect(await metadata.json()).toMatchObject({
+      name: "argo",
+      url: "https://argoproj.github.io/argo-helm",
+      example_charts: ["argo-cd", "argo-workflows", "argo-rollouts", "argo-events"],
+    });
+
+    const index = await charts.fetch(...makeRequest("/charts/argo/index.yaml"));
+    expect(index.status).toBe(200);
+    expect(mockEzfetch).toHaveBeenCalledWith("https://argoproj.github.io/argo-helm", [
+      "index.yaml",
+    ]);
+    const body = await index.text();
+    const uuid = body.match(
+      /https:\/\/mirs\.uk\/charts\/argo\/res\/([0-9a-f-]+)\/argo-cd-9\.4\.1\.tgz/,
+    )?.[1];
+    expect(uuid).toBeTruthy();
+
+    mockCachedfetch.mockResolvedValue(new Response("argo-tarball"));
+    const tarball = await charts.fetch(
+      ...makeRequest(`/charts/argo/res/${uuid}/argo-cd-9.4.1.tgz`),
+    );
+    expect(mockCachedfetch).toHaveBeenCalledWith(
+      "https://argoproj.github.io/argo-helm/argo-cd-9.4.1.tgz",
+    );
+    expect(await tarball.text()).toBe("argo-tarball");
   });
 
   it("rewrites chart urls to absolute mirror res/<uuid>/<filename> urls", async () => {
