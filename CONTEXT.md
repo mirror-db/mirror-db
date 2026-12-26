@@ -5,6 +5,17 @@ Glossary of the project's domain language. Implementation details live in
 
 ## Terms
 
+### Installation
+
+The placement of one verified GitHub Release asset's payload into a chosen
+directory as real files, without shims or version-switching state.
+
+### Verified transfer
+
+The download of one selected GitHub Release asset together with its declared
+size and digest checks. Whether a checksum was published is explicit; its absence
+never silently becomes a successful verification.
+
 ### Mirror
 
 A public, no-login-facing view of one upstream distribution channel. A mirror is

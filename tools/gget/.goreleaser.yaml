@@ -1,0 +1,39 @@
+version: 2
+
+project_name: gget
+
+builds:
+  - id: gget
+    main: .
+    binary: gget_{{ .Version }}_{{ .Os }}_{{ .Arch }}
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - >-
+        -s -w -buildid=
+        -X main.version={{ .Version }}
+        -X main.commit={{ .Commit }}
+        -X main.date={{ .Date }}
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+archives:
+  - id: gget
+    ids:
+      - gget
+    formats:
+      - binary
+    name_template: gget_{{ .Version }}_{{ .Os }}_{{ .Arch }}
+
+checksum:
+  name_template: gget_checksums.txt
+  algorithm: sha256
+
+changelog:
+  disable: true
