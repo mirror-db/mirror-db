@@ -80,6 +80,30 @@ entries:
         - argo-cd-9.4.1.tgz
 `;
 
+const METALLB_CHART_URL =
+  "https://github.com/metallb/metallb/releases/download/metallb-chart-0.16.2/metallb-0.16.2.tgz";
+const METALLB_INDEX_YAML = `apiVersion: v1
+generated: "2026-11-04T12:23:08Z"
+entries:
+  metallb:
+    - name: metallb
+      version: 0.16.2
+      urls:
+        - ${METALLB_CHART_URL}
+`;
+
+const FRR_K8S_CHART_URL =
+  "https://github.com/metallb/frr-k8s/releases/download/frr-k8s-chart-0.0.27/frr-k8s-0.0.27.tgz";
+const FRR_K8S_INDEX_YAML = `apiVersion: v1
+generated: "2026-10-14T10:08:30Z"
+entries:
+  frr-k8s:
+    - name: frr-k8s
+      version: 0.0.27
+      urls:
+        - ${FRR_K8S_CHART_URL}
+`;
+
 beforeEach(() => {
   vi.clearAllMocks();
   // Fresh Response per call — the keeper re-fetches the index on each refresh.
@@ -213,6 +237,76 @@ describe("charts mirror", () => {
       "https://argoproj.github.io/argo-helm/argo-cd-9.4.1.tgz",
     );
     expect(await tarball.text()).toBe("argo-tarball");
+  });
+
+  it("registers MetalLB and mirrors its GitHub release chart urls", async () => {
+    mockEzfetch.mockImplementation(async (url: string) =>
+      new Response(
+        url === "https://metallb.github.io/metallb" ? METALLB_INDEX_YAML : INDEX_YAML,
+      ),
+    );
+
+    const metadata = await charts.fetch(...makeRequest("/charts/metallb"));
+    expect(metadata.status).toBe(200);
+    expect(await metadata.json()).toMatchObject({
+      name: "metallb",
+      url: "https://metallb.github.io/metallb",
+      example_charts: ["metallb"],
+    });
+
+    const index = await charts.fetch(...makeRequest("/charts/metallb/index.yaml"));
+    expect(index.status).toBe(200);
+    expect(mockEzfetch).toHaveBeenCalledWith("https://metallb.github.io/metallb", [
+      "index.yaml",
+    ]);
+    const body = await index.text();
+    expect(body).not.toContain(METALLB_CHART_URL);
+    const uuid = body.match(
+      /https:\/\/mirs\.uk\/charts\/metallb\/res\/([0-9a-f-]+)\/metallb-0\.16\.2\.tgz/,
+    )?.[1];
+    expect(uuid).toBeTruthy();
+
+    mockCachedfetch.mockResolvedValue(new Response("metallb-tarball"));
+    const tarball = await charts.fetch(
+      ...makeRequest(`/charts/metallb/res/${uuid}/metallb-0.16.2.tgz`),
+    );
+    expect(mockCachedfetch).toHaveBeenCalledWith(METALLB_CHART_URL);
+    expect(await tarball.text()).toBe("metallb-tarball");
+  });
+
+  it("registers FRR-K8s and mirrors its GitHub release chart urls", async () => {
+    mockEzfetch.mockImplementation(async (url: string) =>
+      new Response(
+        url === "https://metallb.github.io/frr-k8s" ? FRR_K8S_INDEX_YAML : INDEX_YAML,
+      ),
+    );
+
+    const metadata = await charts.fetch(...makeRequest("/charts/frr-k8s"));
+    expect(metadata.status).toBe(200);
+    expect(await metadata.json()).toMatchObject({
+      name: "frr-k8s",
+      url: "https://metallb.github.io/frr-k8s",
+      example_charts: ["frr-k8s"],
+    });
+
+    const index = await charts.fetch(...makeRequest("/charts/frr-k8s/index.yaml"));
+    expect(index.status).toBe(200);
+    expect(mockEzfetch).toHaveBeenCalledWith("https://metallb.github.io/frr-k8s", [
+      "index.yaml",
+    ]);
+    const body = await index.text();
+    expect(body).not.toContain(FRR_K8S_CHART_URL);
+    const uuid = body.match(
+      /https:\/\/mirs\.uk\/charts\/frr-k8s\/res\/([0-9a-f-]+)\/frr-k8s-0\.0\.27\.tgz/,
+    )?.[1];
+    expect(uuid).toBeTruthy();
+
+    mockCachedfetch.mockResolvedValue(new Response("frr-k8s-tarball"));
+    const tarball = await charts.fetch(
+      ...makeRequest(`/charts/frr-k8s/res/${uuid}/frr-k8s-0.0.27.tgz`),
+    );
+    expect(mockCachedfetch).toHaveBeenCalledWith(FRR_K8S_CHART_URL);
+    expect(await tarball.text()).toBe("frr-k8s-tarball");
   });
 
   it("rewrites chart urls to absolute mirror res/<uuid>/<filename> urls", async () => {

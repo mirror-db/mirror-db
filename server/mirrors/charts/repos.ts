@@ -90,4 +90,14 @@ export const HelmReposList: HelmRepo[] = [
     url: "https://argoproj.github.io/argo-helm",
     example_charts: ["argo-cd", "argo-workflows", "argo-rollouts", "argo-events"],
   },
+  {
+    name: "metallb",
+    url: "https://metallb.github.io/metallb",
+    example_charts: ["metallb"],
+  },
+  {
+    name: "frr-k8s",
+    url: "https://metallb.github.io/frr-k8s",
+    example_charts: ["frr-k8s"],
+  },
 ];
