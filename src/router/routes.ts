@@ -37,6 +37,12 @@ const contentRoutes: RouteRecordRaw[] = [
     component: () => import("../views/CodePage.vue"),
     meta: { title: route.title, language: route.language, pathTitle: true },
   })),
+  {
+    path: webRoutes.useGgetScript.path,
+    name: webRoutes.useGgetScript.name,
+    component: () => import("../views/UseGgetPage.vue"),
+    meta: { title: webRoutes.useGgetScript.title },
+  },
 ];
 
 const directoryRoutes: RouteRecordRaw[] = directoryMounts.map((mount) => ({

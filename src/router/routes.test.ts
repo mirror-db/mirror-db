@@ -23,6 +23,10 @@ describe("SPA route catalog", () => {
     expect(router.resolve("/scripts/oci/docker.sh?sudo=true").name).toBe(webRoutes.ociScript.name);
   });
 
+  it("matches the use-gget guide page", () => {
+    expect(router.resolve("/scripts/use-gget").name).toBe(webRoutes.useGgetScript.name);
+  });
+
   it("matches root and nested paths for every browsable mirror", () => {
     for (const mount of directoryMounts) {
       expect(router.resolve(`/${mount}`).name).toBe(directoryRouteName(mount));

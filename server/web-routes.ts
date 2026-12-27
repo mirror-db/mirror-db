@@ -22,6 +22,8 @@ const scriptsBase = `/${mountSwitches.scripts}`;
 /** Hono paths, relative to their mounted applications. */
 export const aptHandlerRoutes = { index: "/", source: "/:file" } as const;
 export const ociScriptHandlerRoute = "/oci/:type";
+export const useGgetScriptHandlerRoute = "/use-gget";
+export const useGgetBinaryHandlerRoute = "/use-gget/:asset";
 
 export const coreWebRoutes = [
   { name: "home", path: "/", title: "首页" },
@@ -44,6 +46,11 @@ export const webRoutes = {
     path: `${scriptsBase}${ociScriptHandlerRoute}`,
     title: "Install script",
     language: "bash",
+  },
+  useGgetScript: {
+    name: "use-gget-script",
+    path: `${scriptsBase}${useGgetScriptHandlerRoute}`,
+    title: "gget 使用脚本",
   },
 } as const;
 
