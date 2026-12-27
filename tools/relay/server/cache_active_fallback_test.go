@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -274,7 +275,6 @@ func TestActiveHoleRangeUnavailableFallsBackToFullGet(t *testing.T) {
 		rangeStatus int
 	}{
 		{"range ignored", http.StatusOK},
-		{"range 500", http.StatusInternalServerError},
 	}
 	shapes := []struct {
 		name    string
@@ -331,15 +331,16 @@ func TestActiveHoleRangeUnavailableFallsBackToFullGet(t *testing.T) {
 				}
 
 				if shape.isRange {
-					// A range delivery does not publish; a complete GET fills the
-					// remaining hole and then the object is local.
+					// The tail consumed the source-wide complete-GET budget. The
+					// remaining middle hole cannot trigger another full download.
 					full := cacheRequest(e.server, http.MethodGet, e.target, nil)
-					if full.Code != http.StatusOK || !bytes.Equal(full.Body.Bytes(), e.body) {
-						t.Fatalf("full get after hole = %d, %d bytes", full.Code, full.Body.Len())
+					if full.Code != http.StatusOK || bytes.Equal(full.Body.Bytes(), e.body) {
+						t.Fatalf("second hole unexpectedly completed: %d, %d bytes", full.Code, full.Body.Len())
 					}
-					if last := e.origin.recorded()[e.origin.count()-1]; last.rangeHeader != "" {
-						t.Fatalf("last hole fill was not a complete GET: %v", e.origin.recorded())
+					if got := len(activeVariants(t, e.store, e.key)); got != 0 {
+						t.Fatalf("budget-exhausted assembly published %d variants", got)
 					}
+					return
 				}
 				if got := len(activeVariants(t, e.store, e.key)); got != 1 {
 					t.Fatalf("published variants = %d, want 1", got)
@@ -358,10 +359,10 @@ func TestActiveHoleRangeUnavailableFallsBackToFullGet(t *testing.T) {
 	}
 }
 
-// TestActiveFailedFallbackEndsEntry proves the other half of the contract: when
-// the complete GET fails too, the entry is terminal and a later request builds
-// a fresh one instead of being served the truncated bytes.
-func TestActiveFailedFallbackEndsEntry(t *testing.T) {
+// TestActiveRangeHTTPStatusEndsEntry proves an upstream HTTP status is
+// terminal: it neither retries nor consumes the complete-GET fallback budget.
+// A later request builds a fresh entry instead of reusing truncated bytes.
+func TestActiveRangeHTTPStatusEndsEntry(t *testing.T) {
 	e := setupAbortedActiveEntry(t, http.StatusInternalServerError)
 	e.origin.failAll.Store(true)
 
@@ -374,6 +375,10 @@ func TestActiveFailedFallbackEndsEntry(t *testing.T) {
 	}
 	if got := second.Header().Get("Content-Length"); got != strconv.Itoa(len(e.body)) {
 		t.Fatalf("failed hole fill Content-Length = %q, want %d", got, len(e.body))
+	}
+	reqs := e.origin.recorded()
+	if len(reqs) != 2 || reqs[1].rangeHeader == "" {
+		t.Fatalf("HTTP status attempts = %v, want initial body plus one Range and no full GET/retry", reqs)
 	}
 
 	e.origin.failAll.Store(false)
@@ -416,13 +421,17 @@ func TestActiveSourceFullGetFallbackShortBody(t *testing.T) {
 	}
 }
 
-// TestActiveSourceFallbackBounds rejects a section outside the known extent
-// before spending a complete GET on it.
+// TestActiveSourceFallbackBounds rejects true extent/overflow errors before
+// spending a complete GET. A request that merely extends past EOF is legal and
+// covered separately below.
 func TestActiveSourceFallbackBounds(t *testing.T) {
-	var full atomic.Int32
+	var full, ranges atomic.Int32
 	upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Range") != "" {
-			http.Error(w, "boom", http.StatusInternalServerError)
+			ranges.Add(1)
+			w.Header().Set("Content-Length", "64")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(bytes.Repeat([]byte("x"), 64))
 			return
 		}
 		full.Add(1)
@@ -441,11 +450,126 @@ func TestActiveSourceFallbackBounds(t *testing.T) {
 	if _, err := src.ReadSection(context.Background(), 64, 8, nil); !errors.Is(err, tiered.ErrOutOfRange) {
 		t.Fatalf("offset at extent = %v, want ErrOutOfRange", err)
 	}
-	if _, err := src.ReadSection(context.Background(), 32, 40, nil); !errors.Is(err, tiered.ErrInvalidRange) {
-		t.Fatalf("section past extent = %v, want ErrInvalidRange", err)
+	if _, err := src.ReadSection(context.Background(), 1, math.MaxInt64, nil); !errors.Is(err, tiered.ErrInvalidRange) {
+		t.Fatalf("overflowing section = %v, want ErrInvalidRange", err)
 	}
 	if got := full.Load(); got != 0 {
-		t.Fatalf("out-of-range sections issued %d complete GETs", got)
+		t.Fatalf("invalid sections issued %d complete GETs", got)
+	}
+	if got := ranges.Load(); got != 1 {
+		t.Fatalf("range requests = %d, want only the out-of-range probe", got)
+	}
+}
+
+func TestActiveSourceFallbackOverlongUsesClampedExtent(t *testing.T) {
+	body := make([]byte, 64)
+	for index := range body {
+		body[index] = byte(index)
+	}
+	for _, test := range []struct {
+		name   string
+		offset int64
+		size   int64
+	}{
+		{name: "bounded overlong", offset: 8, size: 64},
+		{name: "maximum sequential read", offset: 0, size: math.MaxInt64},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var full, ranges atomic.Int32
+			upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Range") != "" {
+					ranges.Add(1)
+				} else {
+					full.Add(1)
+				}
+				w.Header().Set("Content-Length", "64")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(body)
+			}))
+			t.Cleanup(upSrv.Close)
+			adapter, err := httpadapter.NewUpstreamFromURL(upSrv.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			src := &activeSource{upstream: adapter, size: 64}
+			reader, err := src.ReadSection(context.Background(), test.offset, test.size, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, readErr := io.ReadAll(reader)
+			_ = reader.Close()
+			if readErr != nil || !bytes.Equal(got, body[test.offset:]) {
+				t.Fatalf("overlong fallback = %d bytes, err %v; want %d", len(got), readErr, 64-test.offset)
+			}
+			if full.Load() != 1 || ranges.Load() != 1 {
+				t.Fatalf("requests: full=%d range=%d, want one each", full.Load(), ranges.Load())
+			}
+			if discarded := src.fullGetDiscarded; discarded != test.offset {
+				t.Fatalf("discarded prefix = %d, want %d", discarded, test.offset)
+			}
+		})
+	}
+}
+
+type closeCallbackBody struct {
+	onClose func()
+	once    sync.Once
+}
+
+func (b *closeCallbackBody) Read([]byte) (int, error) { return 0, io.EOF }
+func (b *closeCallbackBody) Close() error {
+	b.once.Do(b.onClose)
+	return nil
+}
+
+func TestActiveFullGetBudgetSurvivesCancellationRace(t *testing.T) {
+	body := []byte("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ01")
+	ctx, cancel := context.WithCancel(context.Background())
+	var requests atomic.Int32
+	var full atomic.Int32
+	transport := resumeRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		requestNumber := requests.Add(1)
+		responseBody := io.ReadCloser(io.NopCloser(bytes.NewReader(body)))
+		if req.Header.Get("Range") == "" {
+			full.Add(1)
+		} else if requestNumber == 1 {
+			// transitionRangeResponse closes the ignored-Range body before
+			// returning ErrRangeUnsupported. Cancel in that window.
+			responseBody = &closeCallbackBody{onClose: cancel}
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK, Status: "200 OK",
+			Header:        http.Header{"Content-Length": {strconv.Itoa(len(body))}},
+			Body:          responseBody,
+			ContentLength: int64(len(body)), Request: req,
+		}, nil
+	})
+	adapter, err := httpadapter.NewUpstreamFromURL("http://upstream.test/object", httpadapter.WithTransport(transport))
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := &activeSource{upstream: adapter, size: int64(len(body))}
+	if _, err := src.ReadSection(ctx, 8, int64(len(body)-8), nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled Range open = %v, want context.Canceled", err)
+	}
+	src.mu.Lock()
+	used := src.fullGetUsed
+	src.mu.Unlock()
+	if used {
+		t.Fatal("cancellation consumed the source-wide full GET budget")
+	}
+
+	reader, err := src.ReadSection(context.Background(), 8, int64(len(body)-8), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, readErr := io.ReadAll(reader)
+	_ = reader.Close()
+	if readErr != nil || !bytes.Equal(got, body[8:]) {
+		t.Fatalf("fallback after cancellation = %d bytes, %v", len(got), readErr)
+	}
+	if full.Load() != 1 {
+		t.Fatalf("full GETs after cancellation = %d, want 1", full.Load())
 	}
 }
 
@@ -455,6 +579,12 @@ func TestActiveSourceFallbackOpenFailure(t *testing.T) {
 	var requests atomic.Int32
 	upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
+		if r.Header.Get("Range") != "" {
+			w.Header().Set("Content-Length", "64")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(bytes.Repeat([]byte("x"), 64))
+			return
+		}
 		http.Error(w, "boom", http.StatusInternalServerError)
 	}))
 	t.Cleanup(upSrv.Close)
@@ -489,7 +619,9 @@ func TestActiveSourceFallbackCancellationClosesBody(t *testing.T) {
 	)
 	upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Range") != "" {
-			http.Error(w, "boom", http.StatusInternalServerError)
+			w.Header().Set("Content-Length", "1024")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(make([]byte, 1024))
 			return
 		}
 		w.Header().Set("Content-Length", "1024")

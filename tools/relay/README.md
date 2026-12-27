@@ -12,6 +12,10 @@ Go 1.26 or newer (the content store uses `google/go-lru`, which requires it).
 go build -o relay
 ```
 
+The build uses the published `go-cloudflare-fastest-transport v0.4.0` and
+`go-tiered-cache v0.0.3` modules. No local `replace` or external `go.work` is
+required.
+
 ## Config
 
 Config file: `$RELAY_CONFIG_DIR/config.yaml` (default `/etc/mirror-relay`).
@@ -46,6 +50,9 @@ cf:                          # edge selection; every key is optional
   # latency_min_score: 250   # reciprocal score; 250 ≈ "answers within 4s"
   # speed_min_score: 65536   # = below 64KiB/s is discarded
   # penalty: 0.5             # score multiplier for a failed request
+  # failure_window: 5m       # sliding window for body-failure quarantine
+  # failure_threshold: 2     # failures in that window; <0 is invalid
+  # quarantine: 15m          # <0 disables quarantine, not score penalties
   # intensity: 0.13          # sweep patience: 0.13 × block count probes
   #                          # without an improvement ends the opening sweep
   # interval: 10s            # steady state: one probe, then rest
@@ -106,6 +113,10 @@ Some have explicit names:
   [Upstream body watchdog](#upstream-body-watchdog)); non-positive timeout/window
   values use their defaults, a negative byte threshold disables low-progress
   detection, and zero uses the default threshold.
+- `CF_FAILURE_WINDOW`, `CF_FAILURE_THRESHOLD` and `CF_QUARANTINE` — body-failure
+  feedback into edge selection. Zero values select `5m`, `2` and `15m`; a negative
+  window or quarantine duration disables quarantine while retaining score
+  penalties, and a negative threshold is a configuration error.
 - `PREFETCH_CONCURRENCY`, `PREFETCH_MAX_TASKS` — background refresh bounds (see
   [Metadata prefetch](#metadata-prefetch)); defaults 4 / 4096.
 - `METRICS_TOKEN` — bearer token for the scrape endpoint (see
@@ -188,7 +199,19 @@ disguise configuration bypass edge selection and therefore ignore this preferenc
 Each pool keeps the best N scored IPs, and a transport picks randomly among the
 top few. A failed request multiplies that IP's score, so a bad edge drifts out of
 selection on its own rather than being banned — and comes back when it measures
-well again.
+well again. A non-cancellation response-body failure, including a watchdog stall,
+applies the same score penalty and feeds a separate sliding-window quarantine in
+the engine. The default is two failures within five minutes, followed by fifteen
+minutes of quarantine. Expiry alone does not restore selection: after the deadline,
+a successful probe that the pool accepts releases the quarantine. Client request
+cancellation creates neither a penalty nor a quarantine observation.
+
+Quarantined edges are excluded from Top-N selection. If no ordinary candidate
+remains and the request carries no explicit retry exclusions, the engine retains
+its DNS fallback instead of returning an exclusion error. The engine's Top-N
+exclusion API (`engine.WithExcludedEdges`) and composed selection observers are
+used by the bounded P3 continuation state machine (ADR 0023); P2 itself did not
+implement continuation or retry a stalled body.
 
 Measurements are gated: while this host cannot reach the canary
 (`223.5.5.5:443`), nothing is probed and in-flight results are discarded. A local
@@ -248,6 +271,9 @@ score describes a moment and a restart is a different one. (This replaces the ol
 `cf-nodes.csv`, which nothing reads any more.)
 
 `GET /.mirror-relay/pool` (JWT-guarded) reports both pools and the gate verdict.
+Its `quarantined` array contains `pool_id`, `ip` and `quarantine_until` in stable
+engine order. An expired entry remains visible until a qualified probe releases
+it, so the array distinguishes quarantine recovery from the passage of time.
 
 Set `cf.latency_url` / `cf.speed_url` to your own endpoints when proxying a
 specific zone: edge routing differs per zone, so ranking on `cloudflare.com`
@@ -287,14 +313,19 @@ timeouts, while the watchdog looks only at body progress (ADR 0022).
   backpressure cannot create a stall. Client `Close`/cancellation is not a stall,
   and `Close` disarms the idle timer and releases a pending read without
   recording a failure.
-- A stall is not eligible for the active Range-to-full-GET fallback. Ordinary
-  network errors keep that fallback. Already-sent response bytes keep their
-  existing semantics, but an incomplete body publishes neither a hash object nor
-  a URL variant, and an active entry fails immediately instead of being joined
-  again.
+- A stall never activates the active Range-to-full-GET fallback directly. With
+  a final digest expectation or valid strong initial ETag, an active section may
+  instead make at most two bounded Range continuations (three attempts total)
+  under ADR 0023. Without that proof, its first failure remains terminal.
+  Already-sent response bytes keep their existing semantics, but an ultimately
+  incomplete body publishes neither a hash object nor a URL variant, and its
+  entry leaves the active index instead of being joined again.
 
-Each body records one stall event and log line. Metrics use only the closed
-`read_idle` / `low_progress` reason label; URLs, keys and digests never become
+Each body records one stall event and log line. When the engine selected an edge,
+the line includes its `pool_id` and IP alongside the reason; proxy, SSH-disguise
+and DNS-fallback requests do not invent edge fields. The IP appears only in that
+one bounded log line, never with a URL or query. Metrics use only the closed
+`read_idle` / `low_progress` reason label; URLs, keys, digests and IPs never become
 labels.
 
 ---
@@ -537,8 +568,28 @@ segment (ADR 0016), built on `go-tiered-cache`:
   request, a `206` without a total size, an unknown or zero length, a body larger
   than `cache.max_size`, a full segment or a low disk watermark falls back to the
   ordinary response.
+- **Resumable sections (ADR 0023)** — one missing section has three upstream
+  attempts at most. Only watchdog stalls, premature EOF and network transport
+  failures retry, and only when the entry has a final SHA-256/SHA-1 expectation
+  or the initial response carried one valid strong ETag. The adapter's
+  `WithExpectedRepresentation` checks total size, identity coding, `Vary` and
+  the exact strong ETag on every response. Weak/missing ETags without a digest
+  keep first-failure terminal behavior. Resumption starts at the bytes actually
+  delivered to the tiered core; `n > 0` plus an error returns those bytes once
+  before continuing. Each attempt has an independent cancelable context and
+  accumulates exclusions for the actual failed edge. `ErrNoAvailableEdge` is
+  terminal and never falls back to DNS. Retry logs contain offset/attempt/edge,
+  never a key, URL or query.
+- **One no-Range fallback** — only a `200` that ignored a Range can spend the
+  source-wide complete-GET budget. The fallback discards the prefix while
+  streaming, occurs at most once across all holes, and never discards more than
+  the object size. HTTP statuses, representation mismatches and stalls do not
+  trigger it. Multiple holes cannot amplify full downloads.
 - **Publication** — the complete fragment is adopted into the store by its real
-  digest. The digest from policy is an expectation: a mismatch publishes nothing.
+  digest. Before opening the scratch source or calling either adopt method, the
+  relay rejects a core end offset that differs from a known declared size;
+  unknown sizes keep their EOF-driven behavior. The digest from policy is an
+  expectation: a mismatch publishes nothing.
   Once published, the entry leaves the active map, the scratch name is reclaimed,
   and readers already streaming keep their open descriptor until they finish.
   LRU and eviction remain the store's.

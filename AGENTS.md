@@ -739,7 +739,8 @@ reaching upstreams directly. Mounted in [server/index.ts](server/index.ts) via
   kinds, 0005 registry token realm scope, 0006 external probes, 0013 one
   Worker-owned APT index, 0014 demand-driven prefetch, 0015 the `immutable`
   policy field, 0016 the immutable active cache, 0022 upstream body liveness
-  and active-assembly failure isolation). A rejected ADR keeps the
+  and active-assembly failure isolation, 0023 resumable active assembly across
+  edges). A rejected ADR keeps the
   reasoning so it is not re-proposed from scratch.
 - [docs/design/](docs/design/) — design and audit references for immutable path
   coverage and the relay telemetry contract.
@@ -892,6 +893,9 @@ cf:                          # edge selection; every key is optional
   # latency_min_score: 250   # reciprocal score; 250 ≈ "answers within 4s"
   # speed_min_score: 65536   # = below 64KiB/s is discarded
   # penalty: 0.5             # score multiplier for a failed request
+  # failure_window: 5m       # sliding window for body-failure quarantine
+  # failure_threshold: 2     # failures in that window; <0 is invalid
+  # quarantine: 15m          # <0 disables quarantine, not score penalties
   # intensity: 0.13          # sweep patience as a fraction of the block list
   # interval: 10s            # steady state: one probe, then rest
   # patrol_latency_interval: 5m
@@ -969,6 +973,14 @@ collection.
 512KiB) use the dots-to-underscores mapping too. Non-positive timeout/window
 values select the default; a zero byte threshold selects 512KiB, while a
 negative threshold disables low-progress detection only.
+
+`cf.failure_window` (`CF_FAILURE_WINDOW`, default 5m),
+`cf.failure_threshold` (`CF_FAILURE_THRESHOLD`, default 2) and `cf.quarantine`
+(`CF_QUARANTINE`, default 15m) map directly onto `engine.Config`; zero values let
+the engine apply those defaults. A negative window or quarantine duration
+disables quarantine while retaining ordinary score penalties. A negative
+threshold is a configuration error rejected by `engine.New`. The relay does not
+set `Config.Now` in production.
 
 ### Upstream transport
 
@@ -1055,7 +1067,33 @@ measurement problem must not become an outage.
 
 `GET /.mirror-relay/pool` (JWT-guarded, like `/cert-pack` and `/mirrors`) reports
 both pools, the gate verdict and which pool is serving — the answer to "why is
-traffic going to that IP".
+traffic going to that IP". Its stable-ordered `quarantined` array reports
+`pool_id`, `ip` and `quarantine_until`, including expired entries still waiting
+for a qualified probe. Without an engine it retains the existing JSON `503`.
+
+Non-cancellation upstream body failures apply the existing score penalty and
+enter the engine's sliding failure window. Its inner `observedBody` owns timer-
+interrupted and non-EOF error attribution. Whenever the post-Read stall snapshot
+is non-nil and the underlying Read returned `err == nil`, the outer watchdog
+calls `Engine.ReportBodyFailure` at most once per body. The synchronous
+`observed != nil` path (low progress and post-Read read-idle) reports after
+`recordStall` and before close/cancel. Timer expiry may instead set the stall
+before the pending Read returns `(n, nil)`; that Read return path reports once
+before cancellation. Non-nil underlying errors never invoke this reporter,
+preventing duplicates, and subsequent stalled Reads do not report again.
+Reporter panics are contained; no Edge/reporter
+is a safe no-op. `Server.upstreamTransport` installs the engine reporter only
+when `s.edge.engine` exists, so explicit proxy/disguise never reports and DNS
+fallback has no selected Edge.
+The default two failures in five minutes quarantine that
+edge for fifteen minutes; the relay keeps no duplicate failure counter. Expiry
+alone never restores selection. A successful probe accepted by the pool after
+expiry releases the state. Quarantine excludes the edge from Top-N selection;
+when no ordinary candidate remains and the request has no explicit exclusions,
+the engine retains its DNS fallback. Client cancellation is not penalized.
+`engine.WithExcludedEdges` and composed selection observers are consumed by the
+bounded P3 resumable continuation state machine (ADR 0023); P2 itself implements
+no continuation or body replay.
 
 One **sweep** at startup, then one probe per interval. A **patrol** re-measures
 every member on its own timers and preempts both (reader/writer gate: probes
@@ -1098,10 +1136,12 @@ instead of exploring the published ranges. Without a snapshot the engine resolve
 because a score describes a moment. This replaces `cf-nodes.csv`, which nothing
 reads any more.
 
-The engine is `github.com/geektr-cloud/go-cloudflare-fastest-transport` (**v0.3.0**),
+The engine is `github.com/geektr-cloud/go-cloudflare-fastest-transport` (**v0.4.0**),
 a separate published module. It used to be mounted at `tools/relay/cft/` and
 referenced by a `replace` while it was validated end to end; the mount is gone,
 CI builds the relay normally, and the image no longer copies a local module.
+P2/P3 use its published selection/quarantine APIs together with
+`go-tiered-cache v0.0.3`; there is no local `replace` or external `go.work`.
 
 **No `http.Client.Timeout`.** It caps the *whole* request including body read,
 so any download longer than the timeout is cut mid-stream (e.g. a 755MB ISO at
@@ -1122,10 +1162,32 @@ excluded regardless of length, and there is no wall-clock progress timer. A full
 60s of actual demand below the threshold is `low_progress`; reaching the
 threshold resets both counters. No pending Read adds no time and cannot stall.
 `Read`/`Close` are safe concurrently, Close is idempotent, stops the idle timer
-and unblocks without a stall, and post-abort bytes are discarded.
-A body logs/records its stall once. Stalls do not activate the active Range
-full-GET fallback (ordinary network errors keep it), and active terminal paths
-fail the entry before cancellation filtering. An ordinary incomplete response
+and unblocks without a stall, and post-abort bytes are discarded. Every outbound
+request receives a watchdog-owned child context. Normal body Close cancels that
+child before closing the engine body, preventing a false body-failure penalty;
+this also covers pending policy-seed (`WithoutCancel`) and response-seed bodies.
+A stall instead closes the underlying body first and cancels only on the Read
+return path, after the engine's synchronous pending Read has recorded the
+non-cancellation failure. A synchronous watchdog stall after a successful Read
+reports the selected Edge once through `Engine.ReportBodyFailure` after
+`recordStall` and before close/cancel. A timer-set stall whose pending Read then
+returns `(n, nil)` reports once on that Read return path before cancellation.
+Underlying non-nil errors do not use the reporter, and later stalled Reads never
+repeat it. Reporter panic is recovered.
+Low progress without a pending Read likewise records, reports and closes before
+cancellation. EOF/terminal read errors cancel after engine
+classification, and RoundTrip errors/nil bodies cancel immediately. All these
+paths share idempotent cancellation and do not leak child contexts.
+A body logs/records its stall once. The watchdog installs a selection observer
+on the outbound request and keeps the result in request/body scope, so a later
+Read stall logs `reason` plus the actual selected `pool_id` and IP when present.
+Proxy, SSH-disguise and DNS-fallback requests do not invent those fields. The IP
+appears only in that bounded log line, never with a URL/query or as a Prometheus
+label. Stalls never directly activate the active Range full-GET fallback. ADR
+0023 instead permits at most two bounded Range continuations when a digest
+expectation or valid strong initial ETag proves the representation; an unproved
+entry still fails on its first stall. Only final active terminal errors fail the
+entry before cancellation filtering. An ordinary incomplete response
 keeps its already-sent bytes but has `complete=false`, storage outcome false and
 no body/variant publication.
 
@@ -1312,7 +1374,10 @@ applies to any path the merged `immutable` pattern matched, where a captured
 digest additionally has to name the stored body.
 
 **Immutable active path** ([cache_active.go](tools/relay/server/cache_active.go),
-[ADR 0016](docs/adr/0016-tiered-active-cache-for-immutable-objects.md)). Only
+[ADR 0016](docs/adr/0016-tiered-active-cache-for-immutable-objects.md); resumable
+continuation in
+[cache_active_resume.go](tools/relay/server/cache_active_resume.go),
+[ADR 0023](docs/adr/0023-resumable-active-assembly-across-edges.md)). Only
 this path diverges from the ordinary chain; a request that does not match
 `immutable` uses `streamAndStore`.
 
@@ -1366,20 +1431,55 @@ this path diverges from the ordinary chain; a request that does not match
   complete body, single and multipart ranges (the 32-range cap), `416`,
   `If-Range` and conditional evaluation from the shared fragment; a partial
   entry is never presented as complete.
-- **Hole fill without byte ranges.** When a missing interval cannot be fetched by
-  a range request — the origin ignores `Range` and answers `200`, or the range
-  request fails before it yields a reader (for example `500`) — the active source
-  repeats the object as one complete `GET`, streams past the prefix and hands the
-  tiered cache exactly the requested section. The prefix is discarded, never
-  buffered and never stored; a body that ends before the section is complete is
-  `io.ErrUnexpectedEOF`. Only a failed complete `GET` fails the entry, so a
-  range-refusing origin still completes a partial assembly. A failure after bytes
-  were already delivered to the section (including a continuation fragment
-  answered `200`) keeps the ordinary terminal semantics: it is not replayed from
-  byte zero. An `UpstreamStallError` is excluded from this complete-GET fallback,
-  so liveness detection never amplifies the failing upstream; ordinary network
-  read errors remain eligible.
-- **Publication.** A complete fragment is published through the hash store's
+- **Resumable section.** One missing section has at most three attempts
+  (initial plus two retries). Only `UpstreamStallError`, premature EOF and
+  network transport failures retry; parent cancellation, active Close,
+  `httpadapter.ErrClosed`, `ErrNoAvailableEdge`, configuration/HTTP status,
+  `Content-Range`, `ErrRepresentationChanged`, coding and tiered extent errors
+  are terminal. Cross-response continuation requires a final SHA-256/SHA-1
+  expectation (`Entry.HasExpectation`) or exactly one valid strong initial ETag.
+  Weak/no ETag without an expectation keeps P1 first-failure terminal behavior.
+  `httpadapter.WithExpectedRepresentation(size, strongETag)` is always applied,
+  so total/size, identity, Vary and any strong ETag are checked on every
+  response. Digest-only continuation remains subject to final Adopt digest
+  verification. The source resumes at `sectionStart + bytes actually returned
+  to the core`; `n>0` plus a recoverable error returns `n,nil`, saves the error
+  for the next Read, and a full section ends without another request. New
+  readers are strictly limited to the remaining length. Intermediate open/read
+  errors never reach `notifyingReader`; only the final error reaches terminal
+  handling and `Entry.Fail`.
+- **Attempt contexts and edges.** Every attempt has an independent cancelable
+  context. `activeSectionReader.opening` registers an opening attempt under
+  `r.mu` before any adapter call; `install` atomically moves it to current, and
+  reader/source Close cancels both opening and installed attempts. A Close
+  racing pendingErr returns `httpadapter.ErrClosed`, never the saved transport
+  error. Cancel/Close consumes no retry and creates no edge penalty. The active
+  source and watchdog compose `engine.WithSelectionObserver` callbacks. Only a
+  successful `httpadapter.PendingResponseReader` whose
+  `UsedPendingResponse()` is true inherits the initial response's selected edge;
+  a new RoundTrip is never mislabeled as pending. Recoverable failures
+  accumulate `engine.WithExcludedEdges` for the actual failed edges.
+  `ErrNoAvailableEdge` is terminal with no DNS fallback. Proxy/DNS paths may
+  retry within the same bound but have no edge to exclude. A retry log has only
+  offset, next attempt and optional pool/IP, never key, URL, query or adapter
+  error text.
+- **Hole fill without byte ranges.** Range is always preferred. Only an origin
+  that ignores Range and answers `200` can spend the source-wide complete-GET
+  fallback; a `200` is never accepted as a `206`, and HTTP statuses or
+  representation mismatches do not trigger fallback. Each active source has at
+  most one extra full GET across all holes and at most one concurrent fallback;
+  the pending initial `200` does not count. Legal overlong requests reserve and
+  open with the clamped remaining extent, never the original overlong size;
+  `reserveFullGet` rechecks the attempt context under `s.mu`, so cancel/Close
+  cannot consume the budget. It streams and discards the prefix,
+  bounded by the declared object size, and hands exactly the remaining section
+  to the core. Once bytes were delivered and neither Range nor the one fallback
+  remains, the entry is terminal instead of repeatedly downloading the object.
+  The no-proof P1 path still excludes stall-triggered full GETs.
+- **Publication.** Before `os.Open` or any adopter call, `entryStore.publish`
+  compares the core's completed end with `Entry.DeclaredSize`; a known mismatch
+  calls `storeFailed` and publishes nothing, while `declared=-1` is unchanged.
+  A complete fragment is then published through the hash store's
   adopt path: `hashstore.Adopt`, or `AdoptTrusted` when the adopter supports it
   and both PrefixSinks saw the whole extent. Either way the source must be a
   completed regular file inside `<CACHE_DIR>/.tmp` at the declared size, and a
@@ -1690,6 +1790,10 @@ content is still fetchable upstream.
   (eligibility, URL-keyed `SetExpectation`, no-recursion fallback), the active
   byte source, reader-failure classification, the bounded wait for publication
   and the URL-variant commit, plus digest-hit and immutable stale-hit delivery.
+  `cache_active_resume.go` — the three-attempt section state machine, strong
+  ETag/digest proof gate, exact core-delivered offsets, independent attempt
+  contexts, composed edge observation/exclusions, and the source-wide one-full-
+  GET fallback budget.
   `immutable_miss.go` — the `CACHE_LOG_IMMUTABLE_MISS` diagnostic: the operator's
   unmodified expression, candidate extraction and the switch-first log gate.
   `variant_identity.go` — the relay's adapter over `internal/variant`: build,
@@ -1698,8 +1802,9 @@ content is still fetchable upstream.
 - `tools/relay/activecache/` — the in-process segment behind that path:
   `manager.go` (key map, acquire/init/fail, entry and byte accounting, idle and
   absolute-max-age reaping, memory Snapshot, controlled Fail/abort, close/retire), `entry.go` (one assembly, metadata, readers, publish
-  settlement, `SetExpectation` for a URL-keyed entry with a response-declared
-  digest), `store.go` (scratch file cache and the `tiered.Store` +
+  settlement, `SetExpectation`/`HasExpectation` for a URL-keyed entry with a
+  response-declared digest), `store.go` (scratch file cache, the pre-open declared
+  size guard, and the `tiered.Store` +
   `CacheHandoff` that publishes through `hashstore.Adopt`, or `AdoptTrusted` when
   the adopter supports it and both sinks are complete), `digest_sink.go` (the
   per-entry `PrefixSinks` pair: a lazy SHA-1/SHA-256 hash plus the byte count
@@ -1877,6 +1982,39 @@ active provider panic zero and server active-gauge wiring. Tests use
 `testing/synctest` or short injected timeouts, not production test hooks or real
 multi-second sleeps.
 
+P2 adds configuration mapping/default/error tests, pool JSON with empty and
+populated quarantine arrays, stable order and expired timestamps, and a local
+`httptest` integration through the real engine and watchdog. Two watchdog-aborted
+bodies quarantine the selected edge, a cancelled request does not change its
+score, a third request without exclusions takes the engine's DNS fallback, and
+the pool endpoint exposes the state. The test also pins selected-edge stall logs
+without URL/query leakage. It uses no public network or real Cloudflare address.
+Synchronous-stall reporter tests use a fake body clock plus the real engine:
+successful-Read low progress and read-idle each lower score and quarantine after
+two failures; timer expiry with a non-nil underlying error leaves the explicit
+reporter at zero while exact engine scores prove one inner observation; a timer
+stall followed by a successful `(n, nil)` Read reports exactly once and later
+stalled Reads do not increase it; non-EOF errors do not double-report;
+reporter panic preserves the stall; normal Close neither reports nor penalizes.
+Server wiring and no-engine routes are also pinned.
+
+P3 (ADR 0023) adds fake-Body/RoundTripper and local `httptest` fault injection:
+initial `200` prefix/stall to a correct-offset `206`, two failures then success,
+`n>0` plus error without loss/duplication, three-attempt exhaustion with no
+body/variant and same-key reacquisition, every representation/status terminal
+case, no-proof/weak-ETag refusal, strong-ETag URL-key continuation, digest-only
+continuation and final mismatch refusal, the one-full-GET/source-wide multi-hole
+budget and prefix bound, Close/cancellation without retry or edge penalty,
+composed selection observers, actual failed-edge exclusion with
+`ErrNoAvailableEdge` and no DNS fallback, and a pre-open size mismatch with zero
+adopter calls. Regression rounds add legal overlong/no-Range fallback with exact
+clamped length and prefix accounting, true bounds/overflow refusal, cancellation
+without budget consumption, real-engine pending-206 initial-edge exclusion and
+new-response attribution, policy/response initial-seed Close without score or
+quarantine changes with a stall penalty/quarantine control, opening RoundTrip
+Close, install/Close and pendingErr/Close races, and HTTP-status request/full-
+GET count assertions. Tests use no public network.
+
 Worker side (`pnpm test`, both vitest projects): `/relaytest` returns all eight
 cases with matching HEAD status/headers, relay-control merges without overriding
 and strips a direct request's `X-MDB-Relay`, mirror-directive injection adds
@@ -1908,10 +2046,12 @@ deployment has been verified.
 ### Build
 
 Go 1.26+ (`google/go-lru` requires it). The immutable active segment uses
-`github.com/geektr-cloud/go-tiered-cache v0.0.2` — its core plus the `adapters/fs`,
+`github.com/geektr-cloud/go-tiered-cache v0.0.3` — its core plus the `adapters/fs`,
 `adapters/http` and `adapters/digest` subpackages (the last feeds the assembly's
 `PrefixSinks`, ADR 0019) — as the only additional runtime module;
-`go.uber.org/goleak` is test-only.
+`go.uber.org/goleak` is test-only. P3's `WithExpectedRepresentation` and engine
+selection/exclusion APIs come from the published module requirements, with no
+local `replace` or external `go.work`.
 
 ```bash
 cd tools/relay && go build -o relay

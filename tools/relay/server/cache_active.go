@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/geektr-cloud/go-cloudflare-fastest-transport/engine"
 	tiered "github.com/geektr-cloud/go-tiered-cache"
 	httpadapter "github.com/geektr-cloud/go-tiered-cache/adapters/http"
 	"github.com/mirror-db/mirror-db/tools/relay/activecache"
@@ -315,10 +316,18 @@ func (s *Server) startActiveFromResponse(r *http.Request, key string, entry *act
 	// the body.
 	resp.Request = activeAdapterRequest(resp.Request)
 
-	opts := make([]httpadapter.Option, 0, 1)
+	opts := make([]httpadapter.Option, 0, 2)
 	if rt := s.upstreamTransport(); rt != nil {
 		opts = append(opts, httpadapter.WithTransport(rt))
 	}
+	strongETag := activeStrongETag(resp.Header)
+	// The adapter validates the complete size, identity coding, Vary baseline,
+	// and (when present) the exact strong validator on every later response.
+	// Digest-only assemblies still get size and metadata validation; a strong
+	// ETag additionally authorizes URL-keyed continuation without a digest.
+	opts = append(opts, httpadapter.WithExpectedRepresentation(size, strongETag))
+	resume := strongETag != "" || entry.HasExpectation()
+	initialEdge, hasInitialEdge := activeInitialEdge(resp.Body)
 
 	// Admission and the tiered cache are ready before the adapter takes the
 	// response body. When they fail, the fetched response is still untouched and
@@ -332,12 +341,16 @@ func (s *Server) startActiveFromResponse(r *http.Request, key string, entry *act
 			return nil, err
 		}
 		return &activeSource{
-			upstream: adapter,
-			entry:    entry,
-			policy:   policyDecisionFromContext(r.Context()),
-			first200: resp.StatusCode == http.StatusOK,
-			size:     size,
-			mirror:   requestTelemetryFrom(r.Context()).mirrorName(),
+			upstream:       adapter,
+			entry:          entry,
+			policy:         policyDecisionFromContext(r.Context()),
+			first200:       resp.StatusCode == http.StatusOK,
+			size:           size,
+			resume:         resume,
+			initialEdge:    initialEdge,
+			hasInitialEdge: hasInitialEdge,
+			attempts:       make(map[*activeAttempt]struct{}),
+			mirror:         requestTelemetryFrom(r.Context()).mirrorName(),
 		}, nil
 	})
 	if err != nil {
@@ -693,103 +706,41 @@ func isOCIManifestPath(path string) bool {
 //     discards such a body for an origin without Accept-Ranges, but its Open
 //     reuses it, so the first full plan runs through Open. Later range plans
 //     still go to the adapter, which issues real range requests;
-//   - an upstream body failure is terminal for the shared entry. It is reported
-//     here, from the source goroutine, rather than waiting for a client read to
-//     surface it: a broken entry must leave the active index at once, so a
-//     later request falls back before writing response headers.
+//   - a recoverable transport failure may continue only under the bounded
+//     proof state machine in cache_active_resume.go. Intermediate failures stay
+//     hidden; only the final error is reported from the source goroutine so a
+//     terminal entry leaves the active index before a later request joins it.
 type activeSource struct {
 	upstream *httpadapter.Upstream
 	entry    *activecache.Entry
 	policy   policyDecision
 	first200 bool
 	size     int64
+	// resume authorizes cross-response continuation after a transport failure.
+	// It requires either a final digest expectation or a valid strong ETag.
+	resume bool
+	// initialEdge is the transport selection that produced a pending initial
+	// response. A failure of that body excludes the same edge on retry.
+	initialEdge    engine.Edge
+	hasInitialEdge bool
 	// mirror labels the upstream bytes of every section this source reads. It is
 	// the mount of the request that seeded the assembly: the tiered core calls
 	// back with its own context, so the per-seed identity is what can be stated.
 	mirror string
 
-	mu       sync.Mutex
-	tookBody bool
+	mu               sync.Mutex
+	tookBody         bool
+	closed           bool
+	attempts         map[*activeAttempt]struct{}
+	fullGetUsed      bool
+	fullGetDiscarded int64
 }
 
 var _ tiered.UpstreamProvider = (*activeSource)(nil)
 var _ io.Closer = (*activeSource)(nil)
 
 func (s *activeSource) ReadSection(ctx context.Context, offset, size int64, extents chan<- tiered.Extent) (io.ReadCloser, error) {
-	ctx = withPolicyDecision(ctx, s.policy)
-	// Hole fills and range reads are real upstream transfers made by the cache
-	// chain, so they carry the cache source even though the reader that needed
-	// them is not the seeding request.
-	ctx = telemetry.WithUpstreamSource(ctx, telemetry.SourceCache, s.mirror)
-
-	var (
-		reader  io.ReadCloser
-		err     error
-		byRange bool
-	)
-	if s.first200 {
-		s.mu.Lock()
-		first := !s.tookBody
-		if first && offset == 0 {
-			// Only the full plan takes the pending body. A partial plan that
-			// loses the race reports errActivePartialFirst and leaves the body
-			// for the full reader.
-			s.tookBody = true
-		}
-		s.mu.Unlock()
-		if first {
-			if s.size >= 0 && offset >= s.size {
-				sendActiveExtent(ctx, extents, s.size)
-				return nil, s.terminal(ctx, fmt.Errorf("relay active: section [%d,%d) outside extent %d: %w",
-					offset, offset+size, s.size, tiered.ErrOutOfRange))
-			}
-			if offset != 0 {
-				// A partial plan raced ahead of the full reader. Taking the
-				// pending full body here would discard everything before its
-				// offset, so only this plan fails; the full reader still gets
-				// the body.
-				return nil, errActivePartialFirst
-			}
-			reader, err = s.upstream.Open(ctx, extents)
-		} else {
-			reader, err = s.upstream.ReadSection(ctx, offset, size, extents)
-			byRange = true
-		}
-	} else {
-		reader, err = s.upstream.ReadSection(ctx, offset, size, extents)
-		byRange = true
-	}
-	if err != nil && byRange && activeRangeFallbackEligible(err) {
-		// The range attempt failed before it handed over a single byte: the
-		// origin ignored Range, answered an error, or was unreachable. A
-		// complete GET can still produce this section, so the entry must not be
-		// failed on the strength of the range answer alone. Nothing has been
-		// delivered to this section yet, so re-reading from the object start is
-		// safe and cannot duplicate bytes.
-		reader, err = s.openSectionFromFullGet(ctx, offset, size, extents)
-	}
-	if err != nil {
-		return nil, s.terminal(ctx, err)
-	}
-	if reader == nil {
-		return nil, nil
-	}
-	return &notifyingReader{ReadCloser: reader, source: s, ctx: ctx}, nil
-}
-
-// activeRangeFallbackEligible reports whether a failed range attempt may be
-// replaced by a complete GET. Cancellation, a closed adapter, an out-of-range
-// decision and a lost race for the pending body all describe the caller rather
-// than the object, so they keep their meaning and are never retried.
-func activeRangeFallbackEligible(err error) bool {
-	return err != nil &&
-		!isUpstreamStall(err) &&
-		!errors.Is(err, context.Canceled) &&
-		!errors.Is(err, context.DeadlineExceeded) &&
-		!errors.Is(err, httpadapter.ErrClosed) &&
-		!errors.Is(err, tiered.ErrOutOfRange) &&
-		!errors.Is(err, tiered.ErrInvalidRange) &&
-		!errors.Is(err, errActivePartialFirst)
+	return s.readSection(ctx, offset, size, extents)
 }
 
 // openSectionFromFullGet serves one section from a complete GET. The origin has
@@ -819,7 +770,7 @@ func (s *activeSource) openSectionFromFullGet(ctx context.Context, offset, size 
 	if reader == nil {
 		return nil, fmt.Errorf("relay active: full GET for section [%d,%d): upstream returned no body", offset, offset+size)
 	}
-	return &fullGetSection{body: reader, skip: offset, remaining: size}, nil
+	return &fullGetSection{body: reader, source: s, skip: offset, remaining: size}, nil
 }
 
 // fullGetSection turns a complete GET body into exactly the requested section by
@@ -827,6 +778,7 @@ func (s *activeSource) openSectionFromFullGet(ctx context.Context, offset, size 
 // complete is a malformed response (io.ErrUnexpectedEOF), never a short section.
 type fullGetSection struct {
 	body      io.ReadCloser
+	source    *activeSource
 	skip      int64
 	remaining int64
 
@@ -838,6 +790,11 @@ func (r *fullGetSection) Read(p []byte) (int, error) {
 	if r.skip > 0 {
 		skipped, err := io.CopyN(io.Discard, r.body, r.skip)
 		r.skip -= skipped
+		if r.source != nil && skipped > 0 {
+			r.source.mu.Lock()
+			r.source.fullGetDiscarded += skipped
+			r.source.mu.Unlock()
+		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				return 0, fmt.Errorf("relay active: full GET ended before section offset: %w", io.ErrUnexpectedEOF)
@@ -867,6 +824,7 @@ func (r *fullGetSection) Close() error {
 }
 
 func (s *activeSource) Close() error {
+	s.closeAttempts()
 	return s.upstream.Close()
 }
 

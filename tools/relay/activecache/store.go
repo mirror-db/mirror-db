@@ -248,6 +248,15 @@ func (s *entryStore) FinalizeFromCache(ctx context.Context, cache tiered.Cache, 
 }
 
 func (s *entryStore) publish(ctx context.Context, path string, size int64) error {
+	// The core's completed extent must agree with the representation admitted
+	// for this entry. Check before opening the source or calling an adopter: a
+	// short or overlong assembly is a failed store operation, never hashstore
+	// input. An unknown declared size (-1) keeps the existing EOF-driven path.
+	if declared := s.entry.DeclaredSize(); declared >= 0 && size != declared {
+		err := fmt.Errorf("activecache: publish extent %d does not match declared size %d: %w", size, declared, ErrInvalidSize)
+		s.entry.m.storeFailed(s.entry, err)
+		return err
+	}
 	file, err := os.Open(path)
 	if err != nil {
 		err = fmt.Errorf("activecache: open published source: %w", err)

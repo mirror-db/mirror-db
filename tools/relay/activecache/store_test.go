@@ -6,6 +6,7 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -63,6 +64,39 @@ func (f *fakeAdopter) count() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.calls
+}
+
+func TestPublishExtentMismatchNeverOpensOrAdopts(t *testing.T) {
+	dir := t.TempDir()
+	fake := &fakeAdopter{}
+	m, err := New(Config{
+		Dir:         dir,
+		Capacity:    1 << 20,
+		MaxEntries:  2,
+		IdleTimeout: time.Minute,
+		Adopt:       fake,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	entry := newEntry(m, "mirror://files/size-guard")
+	entry.declaredSize = 8
+	entry.state = stateReady
+	store := newEntryStore(entry, "", "", fake, true, nil, nil)
+
+	// The missing path proves the size check runs before os.Open as well as
+	// before Adopt: the extent disagreement is the error that must surface.
+	err = store.publish(context.Background(), m.tmpDir+"/does-not-exist", 7)
+	if !errors.Is(err, ErrInvalidSize) {
+		t.Fatalf("publish error = %v, want ErrInvalidSize", err)
+	}
+	if got := fake.count(); got != 0 {
+		t.Fatalf("mismatched extent reached Adopt %d times", got)
+	}
+	if entry.Err() == nil {
+		t.Fatal("size mismatch did not settle the entry as failed")
+	}
 }
 
 func TestSharedStoreReadsUseLocalDescriptor(t *testing.T) {

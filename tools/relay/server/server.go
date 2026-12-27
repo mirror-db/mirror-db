@@ -474,7 +474,11 @@ func (s *Server) upstreamTransport() http.RoundTripper {
 		base = telemetry.NewUpstreamTransport(base, upstreamObserver)
 	}
 	stallObserver, _ := upstreamObserver.(upstreamStallObserver)
-	return newUpstreamWatchdogTransport(base, s.upstreamBody, stallObserver)
+	var reporter upstreamEdgeFailureReporter
+	if s.edge != nil && s.edge.engine != nil {
+		reporter = s.edge.engine
+	}
+	return newUpstreamWatchdogTransport(base, s.upstreamBody, stallObserver, reporter)
 }
 
 // fixedTransport is the unrouted transport: an explicit route when one is

@@ -124,6 +124,21 @@ The relay's observation of pending upstream body reads and their byte progress.
 It distinguishes an **upstream stall** from a response that is merely waiting
 for downstream demand; it is not a whole-request timeout.
 
+### Edge quarantine
+
+Temporary ineligibility of one measured edge for new transport selection after
+repeated upstream body failures. It is local edge-selection state, not a cached
+content state, a judgement about an entire upstream service, or a consequence of
+client cancellation. Expiry permits a later qualified probe to recover the edge;
+expiry alone does not restore selection.
+
+### Resumable assembly
+
+Continuation of one **immutable active assembly** after a recoverable transport
+failure, using the same representation and resuming after bytes already accepted
+by the assembly. It is not replay of an unproved representation, a durable
+restart of scratch state, or relaxation of final digest verification.
+
 ### Active assembly deadline
 
 An absolute lifetime bound for an unfinished **immutable active assembly**.

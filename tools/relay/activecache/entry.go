@@ -122,6 +122,14 @@ func parseDigestKey(key string) (hashstore.Algorithm, string) {
 // Key returns the deduplication key this entry was acquired with.
 func (e *Entry) Key() string { return e.key }
 
+// HasExpectation reports whether publication has a final content digest to
+// verify. The expectation may come from a digest-shaped key or SetExpectation.
+func (e *Entry) HasExpectation() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.algo != "" && e.digest != ""
+}
+
 // SetExpectation records the content digest the body is expected to have. It is
 // an expectation for Adopt, never a key: the entry keeps the key it was acquired
 // with, so a URL-keyed entry stays URL-keyed. It must be called by the creator

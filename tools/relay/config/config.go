@@ -425,6 +425,13 @@ func GetCfSpeedURL() string         { return strings.TrimSpace(viper.GetString("
 func GetCfLatencyMinScore() float64 { return viper.GetFloat64("cf.latency_min_score") }
 func GetCfSpeedMinScore() float64   { return viper.GetFloat64("cf.speed_min_score") }
 func GetCfPenalty() float64         { return viper.GetFloat64("cf.penalty") }
+func GetCfFailureWindow() time.Duration {
+	return viper.GetDuration("cf.failure_window")
+}
+func GetCfFailureThreshold() int { return viper.GetInt("cf.failure_threshold") }
+func GetCfQuarantine() time.Duration {
+	return viper.GetDuration("cf.quarantine")
+}
 
 func GetCfPatrolLatencyInterval() time.Duration {
 	return viper.GetDuration("cf.patrol_latency_interval")

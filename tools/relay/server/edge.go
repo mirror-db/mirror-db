@@ -90,6 +90,9 @@ func engineConfig() engine.Config {
 		SeedCount:             config.GetCfSeedCount(),
 		SpeedSeedCount:        config.GetCfSpeedSeedCount(),
 		Penalty:               config.GetCfPenalty(),
+		FailureWindow:         config.GetCfFailureWindow(),
+		FailureThreshold:      config.GetCfFailureThreshold(),
+		Quarantine:            config.GetCfQuarantine(),
 		PatrolLatencyInterval: config.GetCfPatrolLatencyInterval(),
 		PatrolSpeedInterval:   config.GetCfPatrolSpeedInterval(),
 
@@ -162,11 +165,12 @@ func (e *edgeSelection) Snapshot() *edgeSnapshot {
 	snap := &edgeSnapshot{
 		// There is no single serving pool: the distributed policy list chooses
 		// per request, and an unavailable speed pool falls back to latency.
-		Pool:     "per-request",
-		TopN:     e.engine.Config().TopN,
-		Latency:  describePool(e.engine.LatencyPool()),
-		Speed:    describePool(e.engine.SpeedPool()),
-		GateOpen: e.gate == nil || e.gate.Open(),
+		Pool:        "per-request",
+		TopN:        e.engine.Config().TopN,
+		Latency:     describePool(e.engine.LatencyPool()),
+		Speed:       describePool(e.engine.SpeedPool()),
+		Quarantined: describeQuarantined(e.engine.QuarantinedEdges()),
+		GateOpen:    e.gate == nil || e.gate.Open(),
 	}
 	if e.gate != nil {
 		snap.GateTarget = e.gate.Target()
@@ -183,16 +187,35 @@ func describePool(p *pool.Pool) []edgeEntry {
 	return out
 }
 
+func describeQuarantined(states []engine.EdgeState) []quarantineEntry {
+	out := make([]quarantineEntry, 0, len(states))
+	for _, state := range states {
+		out = append(out, quarantineEntry{
+			IP:              state.IP,
+			PoolID:          uint32(state.PoolID),
+			QuarantineUntil: state.QuarantineUntil,
+		})
+	}
+	return out
+}
+
 // edgeSnapshot is the JSON shape of /.mirror-relay/pool.
 type edgeSnapshot struct {
 	// Pool is which pool the proxy draws from, so a reader knows which list is
 	// the one actually serving traffic.
-	Pool       string      `json:"pool"`
-	TopN       int         `json:"top_n"`
-	GateOpen   bool        `json:"gate_open"`
-	GateTarget string      `json:"gate_target,omitempty"`
-	Latency    []edgeEntry `json:"latency"`
-	Speed      []edgeEntry `json:"speed"`
+	Pool        string            `json:"pool"`
+	TopN        int               `json:"top_n"`
+	GateOpen    bool              `json:"gate_open"`
+	GateTarget  string            `json:"gate_target,omitempty"`
+	Latency     []edgeEntry       `json:"latency"`
+	Speed       []edgeEntry       `json:"speed"`
+	Quarantined []quarantineEntry `json:"quarantined"`
+}
+
+type quarantineEntry struct {
+	IP              string    `json:"ip"`
+	PoolID          uint32    `json:"pool_id"`
+	QuarantineUntil time.Time `json:"quarantine_until"`
 }
 
 type edgeEntry struct {

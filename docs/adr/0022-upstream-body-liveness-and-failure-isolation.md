@@ -66,13 +66,15 @@ after a watchdog abort has those bytes discarded rather than delivered as
 normal data. One body has one stall transition, one metric observation and one
 log line; layered cache/active readers do not multiply them.
 
-### 3. A stall is terminal for an assembly, not a retry reason
+### 3. A stall cannot trigger a full-GET replay
 
 A watchdog stall is excluded from `activeRangeFallbackEligible`: it cannot
-trigger the hole-fill complete GET. Ordinary network read errors retain that
-existing fallback. `activeSource.terminal` and `failActiveDelivery` classify a
-stall before cancellation filters, so it reaches `Entry.Fail`, removes the key
-and wakes initialization waiters immediately.
+trigger the hole-fill complete GET. P1 made every active stall terminal.
+[ADR 0023](0023-resumable-active-assembly-across-edges.md) later adds a bounded
+Range continuation only with a final digest expectation or valid strong initial
+ETag; the no-proof path retains this terminal behavior, and no stall directly
+spends the complete-GET budget. Final terminal paths still reach `Entry.Fail`,
+remove the key and wake initialization waiters.
 
 The ordinary `streamAndStore` contract is unchanged after headers have been
 sent: already-written client bytes are not rolled back, the delivery is
@@ -131,19 +133,64 @@ Provider methods remain nil-safe. A snapshot-provider panic yields a present
 zero gauge and does not affect scraping or proxying. No URL, digest, key, IP or
 client label is introduced.
 
-## P2 boundary
+### 7. Body failures feed edge quarantine
 
-A later P2 may add upstream quarantine. The proposed rule is two failures in
-five minutes causing a fifteen-minute quarantine, but **P1 implements no failure
-window, quarantine state or routing change**. P1 only detects body stalls,
-isolates their existing delivery/assembly failures, bounds active assembly age
-and exposes the local operations/telemetry surface.
+The engine owns non-cancellation response-body failure accounting; the relay does
+not keep a second failure counter. Its body wrapper applies the ordinary score
+penalty and records failures in `cf.failure_window` (default five minutes).
+`cf.failure_threshold` defaults to two. Reaching that threshold quarantines the
+selected edge for `cf.quarantine` (default fifteen minutes). Zero values select
+those defaults, a negative window or quarantine duration disables quarantine
+while retaining penalties, and a negative threshold is a configuration error.
+The relay maps the fields onto `engine.Config` without replacing `Config.Now` in
+production.
+
+A quarantined edge is ineligible for Top-N selection. Expiry does not itself
+restore eligibility: a later successful probe accepted by the pool releases the
+state. If every ordinary candidate is quarantined and the request has no explicit
+retry exclusions, the engine keeps its DNS fallback. `engine.WithExcludedEdges`
+and composed selection observers are consumed by ADR 0023's bounded resumable
+continuation; P2 itself implements no continuation or body replay.
+
+The shared watchdog registers `engine.WithSelectionObserver` on each outbound
+request. A request-scoped, race-safe value retains the selected edge for later
+body reads. Its single stall log includes `reason`, `pool_id` and `ip` when an
+edge was actually selected; proxy, SSH-disguise and DNS-fallback requests carry
+no invented edge identity. URLs and queries stay out of the line, and IPs never
+become Prometheus labels.
+
+`Server.upstreamTransport` also installs the engine as an optional body-failure
+reporter when an engine exists. Most failures remain owned by the engine's inner
+`observedBody`. The exception is any underlying `Read` that returns success
+while the watchdog's stall snapshot is set: low progress and the synchronous
+read-idle duration check can both see `err == nil`, and a timer may set the stall
+just before a pending Read returns `(n, nil)`. In all these shapes the engine had
+no failure to observe. The synchronous path reports after `recordStall` and
+before body close/cancellation; the timer race reports on the Read return path
+after the recorded stall is visible and before cancellation. A timer-expiry Read
+that returns a non-nil error never calls the reporter, so the engine's own error
+attribution is not duplicated. The call is panic-contained and occurs at most
+once per body, including subsequent stalled Reads; a missing edge or reporter is
+a no-op. Explicit proxy/disguise routes install no reporter, and DNS fallback has
+no selected edge. Logs and the 19 telemetry families are unchanged.
+
+`GET /.mirror-relay/pool` adds a stable-ordered `quarantined` array with
+`pool_id`, `ip` and `quarantine_until`. It includes expired quarantines still
+waiting for a qualified probe. Without an engine, the endpoint retains its
+existing `503` response.
+
+The relay consumes these engine APIs from the published
+`go-cloudflare-fastest-transport v0.4.0` module. No local `replace` or external
+`go.work` is required.
 
 ## Consequences
 
 Healthy long downloads and slow clients continue without a total deadline. A
 body that stops making progress now releases its request and shared assembly
-instead of waiting forever. Operators can inspect and abort a live assembly
-without placing keys in URLs or metrics. The changes are process-local; nothing
-is persisted to the hash store or shared bucket as liveness state, and no
-production deployment or operational rollout is asserted by this ADR.
+instead of waiting forever. Repeated body failures remove only the selected edge
+from new selections until a qualified probe recovers it; client cancellation
+does not penalize it. Operators can inspect quarantines and inspect or abort a
+live assembly without placing keys in URLs or IPs in metrics. The changes are
+process-local; nothing is persisted to the hash store or shared bucket as
+liveness or quarantine state, and no production deployment or operational
+rollout is asserted by this ADR.

@@ -1296,11 +1296,10 @@ func (b *trackingBody) Close() error {
 	return b.ReadCloser.Close()
 }
 
-// TestActiveAbortedFullGetDoesNotPoisonEntry covers the terminal-notification
-// path: the creator's full body ends early, the entry leaves the index at once,
-// and the next client gets a complete body from a fresh assembly instead of a
-// truncated cached body carrying the old Content-Length.
-func TestActiveAbortedFullGetDoesNotPoisonEntry(t *testing.T) {
+// TestActiveAbortedFullGetResumesWithinAttemptBudget covers the proved
+// continuation path: the early EOF is hidden, the next Range is ignored, and
+// the single complete-GET fallback finishes the same entry. Later reads local.
+func TestActiveAbortedFullGetResumesWithinAttemptBudget(t *testing.T) {
 	body := activeBody()
 	var (
 		mu    sync.Mutex
@@ -1318,8 +1317,8 @@ func TestActiveAbortedFullGetDoesNotPoisonEntry(t *testing.T) {
 		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 		w.WriteHeader(http.StatusOK)
 		if n == 1 {
-			// Return before the declared length: the relay's exact reader sees
-			// io.ErrUnexpectedEOF, which must fail the shared entry.
+			// Return before the declared length: the strong ETag and policy
+			// digest authorize a bounded continuation at the delivered offset.
 			_, _ = w.Write(body[:len(body)/2])
 			if flusher, ok := w.(http.Flusher); ok {
 				flusher.Flush()
@@ -1335,32 +1334,31 @@ func TestActiveAbortedFullGetDoesNotPoisonEntry(t *testing.T) {
 	target := "/docker/v2/app/blobs/sha256:" + bodyDigestHex(string(body))
 
 	first := cacheRequest(s, http.MethodGet, target, nil)
-	if first.Code != http.StatusOK {
-		t.Fatalf("first GET = %d", first.Code)
+	if first.Code != http.StatusOK || !bytes.Equal(first.Body.Bytes(), body) {
+		t.Fatalf("resumed first GET = %d, %d bytes", first.Code, first.Body.Len())
 	}
 
 	second := cacheRequest(s, http.MethodGet, target, nil)
 	if second.Code != http.StatusOK || !bytes.Equal(second.Body.Bytes(), body) {
-		t.Fatalf("second GET after aborted assembly = %d, %d bytes", second.Code, second.Body.Len())
+		t.Fatalf("second GET after resumed assembly = %d, %d bytes", second.Code, second.Body.Len())
 	}
-	if up.count() != 2 {
-		t.Fatalf("aborted assembly was reused: upstream %d", up.count())
+	if up.count() != 3 {
+		t.Fatalf("continuation attempts = %d, want initial body + Range + complete GET", up.count())
 	}
 
 	third := cacheRequest(s, http.MethodGet, target, nil)
 	if third.Code != http.StatusOK || !bytes.Equal(third.Body.Bytes(), body) {
-		t.Fatalf("third GET after rebuild = %d, %d bytes", third.Code, third.Body.Len())
+		t.Fatalf("third local GET = %d, %d bytes", third.Code, third.Body.Len())
 	}
-	if up.count() != 2 {
-		t.Fatalf("rebuilt entry did not serve locally: upstream %d", up.count())
+	if up.count() != 3 {
+		t.Fatalf("completed entry did not serve locally: upstream %d", up.count())
 	}
 }
 
-// TestActiveLateRange200FallsBackToCompleteGet covers a 206 seed followed by a
-// full GET whose hole fetches are answered with a 200. The origin ignored Range,
-// so each hole is filled by a complete GET with its prefix discarded: the second
-// client gets every byte instead of a truncated 200, and the third is local.
-func TestActiveLateRange200FallsBackToCompleteGet(t *testing.T) {
+// TestActiveLateRange200FullGetBudgetRejectsSecondHole covers a 206 seed with
+// holes on both sides. The first ignored Range consumes the sole complete-GET
+// fallback; the second hole fails instead of downloading the object again.
+func TestActiveLateRange200FullGetBudgetRejectsSecondHole(t *testing.T) {
 	body := activeBody()
 	var (
 		mu       sync.Mutex
@@ -1400,23 +1398,39 @@ func TestActiveLateRange200FallsBackToCompleteGet(t *testing.T) {
 	}
 
 	second := cacheRequest(s, http.MethodGet, target, nil)
-	if second.Code != http.StatusOK || !bytes.Equal(second.Body.Bytes(), body) {
-		t.Fatalf("full GET over two holes = %d, %d bytes (want %d)", second.Code, second.Body.Len(), len(body))
+	if second.Code != http.StatusOK || bytes.Equal(second.Body.Bytes(), body) {
+		t.Fatalf("full GET over two holes unexpectedly completed = %d, %d bytes", second.Code, second.Body.Len())
 	}
 	mu.Lock()
 	seen := append([]string(nil), requests...)
 	mu.Unlock()
-	// Seed, then one range attempt and one complete GET per hole ([0,100) and
-	// [200,end)).
-	if len(seen) != 5 {
-		t.Fatalf("upstream requests = %d (%v), want 5", len(seen), seen)
+	// Seed, then one range attempt and one complete GET for the first hole,
+	// followed by one final range attempt whose fallback budget is exhausted.
+	if len(seen) != 4 {
+		t.Fatalf("upstream requests = %d (%v), want 4", len(seen), seen)
 	}
-	if seen[len(seen)-1] != "" {
-		t.Fatalf("last hole fill was not a complete GET: %v", seen)
+	fullGets := 0
+	for _, value := range seen[1:] {
+		if value == "" {
+			fullGets++
+		}
+	}
+	if fullGets != 1 {
+		t.Fatalf("complete GET fallbacks = %d, want 1: %v", fullGets, seen)
 	}
 	key := "mirror://docker/v2/app/blobs/sha256:" + digest
+	if got := len(activeVariants(t, store, key)); got != 0 {
+		t.Fatalf("incomplete assembly published variants = %d, want 0", got)
+	}
+
+	// Terminal failure removes the key. A fresh full 200 assembles and
+	// publishes normally, and the following request is local.
+	recovered := cacheRequest(s, http.MethodGet, target, nil)
+	if recovered.Code != http.StatusOK || !bytes.Equal(recovered.Body.Bytes(), body) {
+		t.Fatalf("recovery GET = %d, %d bytes", recovered.Code, recovered.Body.Len())
+	}
 	if got := len(activeVariants(t, store, key)); got != 1 {
-		t.Fatalf("published variants = %d, want 1", got)
+		t.Fatalf("recovered variants = %d, want 1", got)
 	}
 
 	before := up.count()

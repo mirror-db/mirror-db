@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	httpadapter "github.com/geektr-cloud/go-tiered-cache/adapters/http"
 	"github.com/mirror-db/mirror-db/tools/relay/config"
 	"github.com/mirror-db/mirror-db/tools/relay/telemetry"
 )
@@ -195,12 +196,15 @@ func TestSlowResponseWriterBackpressureDoesNotStallUpstream(t *testing.T) {
 	}
 }
 
-func TestActiveRangeFallbackDoesNotAmplifyAStall(t *testing.T) {
+func TestActiveRangeFallbackRequiresRangeUnsupported(t *testing.T) {
 	stall := &UpstreamStallError{Reason: telemetry.StallReadIdle}
 	if activeRangeFallbackEligible(stall) {
 		t.Fatal("a stall triggered a complete-GET range fallback")
 	}
-	if !activeRangeFallbackEligible(errors.New("ordinary network read failed")) {
-		t.Fatal("ordinary network failure lost its existing full-GET fallback")
+	if activeRangeFallbackEligible(errors.New("ordinary network read failed")) {
+		t.Fatal("an ordinary network failure triggered a complete-GET fallback")
+	}
+	if !activeRangeFallbackEligible(httpadapter.ErrRangeUnsupported) {
+		t.Fatal("an origin that ignored Range did not establish fallback eligibility")
 	}
 }
