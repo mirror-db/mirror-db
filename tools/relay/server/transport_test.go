@@ -135,13 +135,22 @@ func TestUpstreamTransportBypassesPolicyWithFixedRoute(t *testing.T) {
 	fixed := plainTransport()
 	s.client.Transport = fixed
 
-	if got := s.upstreamTransport(); got != fixed {
+	got := s.upstreamTransport()
+	watchdog, ok := got.(*upstreamWatchdogTransport)
+	if !ok {
+		t.Fatalf("upstream transport = %T, want watchdog", got)
+	}
+	if watchdog.base != http.RoundTripper(fixed) {
 		t.Fatal("fixed transport was replaced by policy routing")
 	}
 
 	s.edge = newTestEdge(t)
-	got := s.upstreamTransport()
-	if _, ok := got.(*policyTransport); !ok {
-		t.Fatalf("edge selection not wrapped in policy routing: %T", got)
+	got = s.upstreamTransport()
+	watchdog, ok = got.(*upstreamWatchdogTransport)
+	if !ok {
+		t.Fatalf("edge upstream transport = %T, want watchdog", got)
+	}
+	if _, ok := watchdog.base.(*policyTransport); !ok {
+		t.Fatalf("edge selection not wrapped in policy routing: %T", watchdog.base)
 	}
 }

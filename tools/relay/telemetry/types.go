@@ -1,5 +1,7 @@
 package telemetry
 
+import "time"
+
 // Outcome classifies how one relay request was answered. It is a closed set:
 // these are the only values the request counter and byte counter can carry, so
 // no cache path can invent a high-cardinality label from a free-form string.
@@ -78,6 +80,23 @@ func (s Source) valid() bool {
 		return true
 	}
 	return false
+}
+
+// StallReason is the closed vocabulary for an upstream body watchdog abort.
+type StallReason string
+
+const (
+	StallReadIdle    StallReason = "read_idle"
+	StallLowProgress StallReason = "low_progress"
+)
+
+func (r StallReason) valid() bool {
+	return r == StallReadIdle || r == StallLowProgress
+}
+
+// ActiveSnapshot is the active assembly state sampled by a scrape.
+type ActiveSnapshot struct {
+	OldestAge time.Duration
 }
 
 // PrefetchKind distinguishes the ordinary refresh task from the aggregate APT

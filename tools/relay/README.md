@@ -31,6 +31,9 @@ upstream:
   url: "https://mirs.uk"     # upstream Worker or upper relay
   # disguise_port: 344        # connect to upstream via SSH-disguised TLS
   # proxy: ""                 # http(s)/socks5 proxy; bypasses edge selection
+  # read_idle_timeout: 10s    # pending Body.Read limit; <=0 uses the default
+  # low_progress_window: 60s  # accumulated pending-Read time; <=0 uses the default
+  # low_progress_min_bytes: 524288  # 512KiB; <0 disables, 0 uses the default
 
 cf:                          # edge selection; every key is optional
   # top_n: 3                 # transports select randomly within Top-N
@@ -64,6 +67,7 @@ cache:                       # content store + request cache; disabled while dir
   #                        # default cache.max_size, never above it; 0 disables
   # active_max_entries: 64 # CACHE_ACTIVE_MAX_ENTRIES; live assemblies; 0 disables
   # active_idle_timeout: 10m  # CACHE_ACTIVE_IDLE_TIMEOUT; idle entry lifetime
+  # active_max_age: 6h        # CACHE_ACTIVE_MAX_AGE; absolute unfinished-entry limit
   # s3:                    # optional shared RustFS bucket; bodies live there
   #   bucket: mirror-cache       # S3_BUCKET
   #   endpoint: https://rustfs.internal:9000  # S3_ENDPOINT (required with bucket)
@@ -94,9 +98,14 @@ Some have explicit names:
   `RELAY_BASE_DOMAINS='[{"domain":"r.example.com","cf_api_token":"tok"}]'`
 - `CACHE_DIR`, `CACHE_CAPACITY`, `CACHE_MAX_SIZE`, `CACHE_DISK_WATER_MARK`,
   `CACHE_ACTIVE_CAPACITY`, `CACHE_ACTIVE_MAX_ENTRIES`,
-  `CACHE_ACTIVE_IDLE_TIMEOUT`, `S3_BUCKET`, `S3_ENDPOINT`, `S3_PREFIX`,
+  `CACHE_ACTIVE_IDLE_TIMEOUT`, `CACHE_ACTIVE_MAX_AGE`, `S3_BUCKET`, `S3_ENDPOINT`, `S3_PREFIX`,
   `S3_REGION` — content store and active segment (see
   [Hash content store](#hash-content-store)).
+- `UPSTREAM_READ_IDLE_TIMEOUT`, `UPSTREAM_LOW_PROGRESS_WINDOW` and
+  `UPSTREAM_LOW_PROGRESS_MIN_BYTES` — response-body liveness (see
+  [Upstream body watchdog](#upstream-body-watchdog)); non-positive timeout/window
+  values use their defaults, a negative byte threshold disables low-progress
+  detection, and zero uses the default threshold.
 - `PREFETCH_CONCURRENCY`, `PREFETCH_MAX_TASKS` — background refresh bounds (see
   [Metadata prefetch](#metadata-prefetch)); defaults 4 / 4096.
 - `METRICS_TOKEN` — bearer token for the scrape endpoint (see
@@ -253,6 +262,41 @@ is preserved byte-for-byte (OCI tags and digests containing `:` or `%2F` survive
 
 Plain HTTP redirects to HTTPS with **308** (method and body preserved).
 
+### Upstream body watchdog
+
+Response bodies share one watchdog at `Server.upstreamTransport()`, outside the
+telemetry wrapper. It covers raw/reverse-proxy and cache exchanges, active seeds,
+adapter Range reads and prefetch whether telemetry is enabled or not. The
+manifest watcher's independent client is unchanged. There is still **no whole
+request timeout**: connect, TLS and response-header phases keep their existing
+timeouts, while the watchdog looks only at body progress (ADR 0022).
+
+- `upstream.read_idle_timeout` (`UPSTREAM_READ_IDLE_TIMEOUT`, default `10s`)
+  applies only while an underlying `Body.Read` is pending. Expiry closes that
+  body and returns an `UpstreamStallError` with `reason=read_idle`.
+- `upstream.low_progress_window` (`UPSTREAM_LOW_PROGRESS_WINDOW`, default `60s`)
+  and `upstream.low_progress_min_bytes`
+  (`UPSTREAM_LOW_PROGRESS_MIN_BYTES`, default `524288`) accumulate only pending
+  `Body.Read` durations. Fewer than 512 KiB after 60s of actual upstream demand
+  is `reason=low_progress`; reaching the threshold resets the accounting. Time
+  between reads is always excluded, whether the client pauses for 1s or 9s.
+  There is no separate wall-clock progress timer.
+- A non-positive timeout/window uses its default. A zero byte threshold uses the
+  default; a negative threshold disables low-progress detection only.
+- No pending `Read` means no low-progress accumulation and no verdict, so client
+  backpressure cannot create a stall. Client `Close`/cancellation is not a stall,
+  and `Close` disarms the idle timer and releases a pending read without
+  recording a failure.
+- A stall is not eligible for the active Range-to-full-GET fallback. Ordinary
+  network errors keep that fallback. Already-sent response bytes keep their
+  existing semantics, but an incomplete body publishes neither a hash object nor
+  a URL variant, and an active entry fails immediately instead of being joined
+  again.
+
+Each body records one stall event and log line. Metrics use only the closed
+`read_idle` / `low_progress` reason label; URLs, keys and digests never become
+labels.
+
 ---
 
 ## `relay forward` — L4 test aid
@@ -316,6 +360,7 @@ Config (env names in parentheses):
 | `cache.active_capacity` (`CACHE_ACTIVE_CAPACITY`) | in-process assembly byte budget; default `cache.max_size`, larger is rejected, `0` disables the segment |
 | `cache.active_max_entries` (`CACHE_ACTIVE_MAX_ENTRIES`) | live assemblies; default 64, `0` disables the segment |
 | `cache.active_idle_timeout` (`CACHE_ACTIVE_IDLE_TIMEOUT`) | idle assembly lifetime; default 10m |
+| `cache.active_max_age` (`CACHE_ACTIVE_MAX_AGE`) | absolute unfinished-assembly lifetime, including referenced entries; default 6h, must be positive |
 | `cache.s3.bucket` (`S3_BUCKET`) | use a shared RustFS bucket instead of local bodies |
 | `cache.s3.endpoint` (`S3_ENDPOINT`) | RustFS endpoint; required with a bucket |
 | `cache.s3.prefix` (`S3_PREFIX`) | key prefix inside the bucket |
@@ -502,12 +547,37 @@ segment (ADR 0016), built on `go-tiered-cache`:
   succeeded, writes the normal URL variant, so a later request without a digest
   capture is local. The client's EOF never waits for it, and only a complete
   object is ever committed.
-- **Limits** — `cache.active_max_entries`, `cache.active_capacity` and
-  `cache.active_idle_timeout` bound only new entries; an admitted assembly is
-  never truncated. Fragments live in `<CACHE_DIR>/.tmp` and are discarded on
-  restart, so only complete objects survive. An explicit `0` for
-  `active_max_entries` or `active_capacity` disables the active segment while
-  the passive store keeps running.
+- **Limits** — `cache.active_max_entries` and `cache.active_capacity` bound new
+  entries; `cache.active_idle_timeout` retires an unreferenced idle entry, and
+  `cache.active_max_age` (default 6h) forcibly aborts an unfinished entry even
+  with readers. An admitted assembly is never truncated into a publication.
+  Max-age abort removes the key, wakes waiters, closes the PassiveCache and its
+  handed-off readers, then closes the pending adapter source. Existing readers
+  keep their scratch descriptors until references drain; PassiveCache.Close does
+  not close Cache or Store.
+  Fragments live in `<CACHE_DIR>/.tmp` and are discarded on restart, so only
+  complete objects survive. An explicit `0` for `active_max_entries` or
+  `active_capacity` disables the active segment while the passive store keeps
+  running.
+
+#### Active assembly operations
+
+With the active manager enabled, the JWT guard used by the other control-plane
+endpoints also protects:
+
+- `GET /.mirror-relay/active` → `{ "entries": [...] }`, a key-sorted, memory-only
+  snapshot of acquireable unfinished entries with key, creation time/age,
+  declared size, state and reference count, never response headers. Published or
+  failed entries with residual readers are excluded;
+- `POST /.mirror-relay/active/fail` with a strict JSON body `{"key":"..."}` →
+  `{ "ok": true }`. The body is capped at 64 KiB, unknown fields/trailing values
+  are rejected, a missing key is `404`, a disabled manager is `503`, and wrong
+  methods are `405` with `Allow`.
+
+These responses are `no-store`. Keys never appear in request URLs or logs. Exact
+paths only: trailing-slash, deeper and case variants remain local `404`s under
+the reserved `/.mirror-relay` root, whose `Authorization` header is never
+forwarded. The fail operation is a controlled abort, not early scratch reclamation.
 
 #### Response-declared immutability
 
@@ -699,9 +769,10 @@ including the APT and PyPI index refreshes, are unaffected.
 
 ## Telemetry
 
-M4 exposes the relay's own metrics on the existing HTTPS listener. The contract
-(family list, labels, units, buckets) is frozen in
-[ADR 0020](../../docs/adr/0020-relay-telemetry.md) and
+M4 exposes the relay's own metrics on the existing HTTPS listener. The 19-instrument
+contract (family list, labels, units, buckets) is frozen in
+[ADR 0020](../../docs/adr/0020-relay-telemetry.md), extended by
+[ADR 0022](../../docs/adr/0022-upstream-body-liveness-and-failure-isolation.md), and
 [Relay 遥测](../../docs/design/relay-telemetry.md).
 
 - **Endpoint:** `GET|HEAD https://<relay>/.mirror-relay/metrics`, Prometheus text
@@ -740,7 +811,10 @@ scrape_configs:
 
 Counters are process-scoped and reset on restart; gauges read in-memory state at
 scrape time (no disk or bucket I/O). Storage `capacity` is the `cache.max_size`
-LRU budget.
+LRU budget. Body liveness adds `relay_upstream_stalls_total{reason="read_idle|low_progress"}`
+and the unlabeled `relay_active_oldest_age_seconds`; the age is the maximum
+`Entry.created` age across acquireable unfinished entries, not idle time or a
+published/failed residual reader.
 Labels are a closed low-cardinality vocabulary (`mirror`, `outcome`, `reason`,
 `source`, `kind`, `result`); the manifest sync is `source=manifest` with no
 `mirror`. Background prefetch bytes never count as client traffic, and a MISS's

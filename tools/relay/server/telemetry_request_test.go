@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -46,6 +47,7 @@ type countingTelemetry struct {
 	requests  []telemetrySample
 	fallbacks []telemetry.Reason
 	upstream  []upstreamSample
+	stalls    []telemetry.StallReason
 }
 
 var (
@@ -71,9 +73,22 @@ func (c *countingTelemetry) RecordUpstreamBytes(source telemetry.Source, mirror 
 	c.mu.Unlock()
 }
 
+func (c *countingTelemetry) RecordUpstreamStall(reason telemetry.StallReason) {
+	c.mu.Lock()
+	c.stalls = append(c.stalls, reason)
+	c.mu.Unlock()
+}
+
+func (c *countingTelemetry) stallReasons() []telemetry.StallReason {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]telemetry.StallReason(nil), c.stalls...)
+}
+
 func (c *countingTelemetry) reset() {
 	c.mu.Lock()
 	c.requests, c.fallbacks, c.upstream = nil, nil, nil
+	c.stalls = nil
 	c.mu.Unlock()
 }
 
@@ -875,6 +890,78 @@ func (r *storeSnapshotRecorder) SetStoreSnapshotProvider(fn func() telemetry.Sto
 	r.mu.Unlock()
 }
 
+type activeSnapshotRecorder struct {
+	fn func() telemetry.ActiveSnapshot
+}
+
+func (r *activeSnapshotRecorder) SetActiveSnapshotProvider(fn func() telemetry.ActiveSnapshot) {
+	r.fn = fn
+}
+
+func TestTelemetryActiveSnapshotSelectsOldestAcquireableEntry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, _ := newCacheServer(t, "http://127.0.0.1:1", cacheServerOptions{mirrors: []Mirror{testMirror()}})
+		publishedResidual, _, err := s.active.Acquire(context.Background(), "published-residual")
+		if err != nil {
+			t.Fatal(err)
+		}
+		data := []byte("published residual")
+		if err := publishedResidual.Init(&activeStaticSource{data: data}, nil, int64(len(data))); err != nil {
+			t.Fatal(err)
+		}
+		reader, err := publishedResidual.Read(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.Copy(io.Discard, reader); err != nil {
+			t.Fatal(err)
+		}
+		_ = reader.Close()
+		if _, err := publishedResidual.WaitPublished(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+
+		oldest, _, err := s.active.Acquire(context.Background(), "oldest")
+		if err != nil {
+			t.Fatal(err)
+		}
+		failedResidual, _, err := s.active.Acquire(context.Background(), "failed-residual")
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * time.Minute)
+		younger, _, err := s.active.Acquire(context.Background(), "younger")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		recorder := &activeSnapshotRecorder{}
+		registerActiveSnapshot(recorder, s.active)
+		if recorder.fn == nil {
+			t.Fatal("active snapshot provider was not registered")
+		}
+		if got := recorder.fn().OldestAge; got < 2*time.Minute || got >= 2*time.Minute+time.Second {
+			t.Fatalf("oldest age = %v, want the two-minute acquireable entry", got)
+		}
+
+		// All three old entries remain in m.live through their creator references,
+		// but none remains acquireable. Only the new pending entry may feed active
+		// operations or oldest-age telemetry.
+		oldest.Fail(nil)
+		failedResidual.Fail(nil)
+		if got := recorder.fn().OldestAge; got >= time.Second {
+			t.Fatalf("failed residual readers polluted oldest age: %v", got)
+		}
+
+		oldest.Release()
+		failedResidual.Release()
+		publishedResidual.Release()
+		younger.Fail(nil)
+		younger.Release()
+		synctest.Wait()
+	})
+}
+
 // capableWriter is a client writer that exposes the opt-in capabilities the
 // relay depends on: flushing, hijacking and a fast ReaderFrom copy path.
 type capableWriter struct {
@@ -1036,6 +1123,7 @@ func TestTelemetryWiringReachesTheScrape(t *testing.T) {
 	// Exactly the wiring NewServer performs, in the same order: storage gauges
 	// with the store, then the prefetch sink and gauges before Start.
 	registerStoreSnapshot(provider, s.hashStore)
+	registerActiveSnapshot(provider, s.active)
 	wirePrefetchTelemetry(provider, s.prefetch)
 	if s.prefetch.observer != provider {
 		t.Fatalf("prefetch observer = %T, want the provider", s.prefetch.observer)
@@ -1064,6 +1152,7 @@ func TestTelemetryWiringReachesTheScrape(t *testing.T) {
 		"relay_storage_bytes 10",
 		"relay_storage_capacity_bytes 1.048576e+06",
 		"relay_prefetch_leases 1",
+		"relay_active_oldest_age_seconds 0",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("scrape lacks %q:\n%s", want, body)

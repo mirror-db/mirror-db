@@ -2,7 +2,8 @@
 
 - **Status:** accepted (2026-12-01); fixes the endpoint, the metric vocabulary and
   the accounting rules before implementation, and keeps OTLP, tracing and process
-  collection out of scope
+  collection out of scope. ADR 0022 extends the fixed list from 17 to 19
+  instruments with upstream-stall and active-oldest-age measurements (2026-12-27).
 - **Date:** 2026-12-01
 
 ## Context
@@ -50,7 +51,7 @@ Prometheus needs.
 `metrics.token` (`METRICS_TOKEN`) is a long-lived bearer token, separate from
 `secret.key` and from the JWT guard. The whole `/.mirror-relay` root is reserved
 by the relay on both its HTTPS and its keepHTTP router: the registered endpoints
-(`cert-pack`, `mirrors`, `pool`, `metrics`) keep their own authentication, and
+(`cert-pack`, `mirrors`, `pool`, `active`, `active/fail`, `metrics`) keep their own authentication, and
 every other path at that root or below it — a trailing slash, a doubled slash, a
 deeper segment or a differently-cased root — is a local `404`. None is ever
 forwarded upstream, so a stray internal URL cannot carry its `Authorization`
@@ -73,8 +74,9 @@ indistinguishable from a broken credential during an incident.
 
 Metrics are named in OpenTelemetry terms in code, with the unit each family
 measures, and the Prometheus exporter converts them with an explicit, standard
-suffix rule: a counter gains `_total`; a duration histogram gains `_seconds` with
-`_bucket`/`_sum`/`_count` siblings; a family whose unit is bytes gains a `_bytes`
+suffix rule: a counter gains `_total`; a seconds-denominated duration histogram
+or gauge gains `_seconds` (with `_bucket`/`_sum`/`_count` siblings for a
+histogram); a family whose unit is bytes gains a `_bytes`
 suffix unless its name already ends with `.bytes` (so `relay.storage.capacity`
 is scraped as `relay_storage_capacity_bytes`, while `relay.storage.bytes` keeps
 its name); every other gauge keeps its name unchanged. Scope information is
@@ -95,7 +97,12 @@ meter scope, so a scope label only multiplies series. `target_info` stays becaus
 it is the standard join key from a series to the service that emitted it, and the
 build version is the one per-binary dimension worth keeping. The exhaustive name
 table, label vocabularies and bucket sets live in
-[Relay 遥测](../design/relay-telemetry.md).
+[Relay 遥测](../design/relay-telemetry.md). The original 17-instrument list is
+extended by ADR 0022 to 19: `relay.upstream.stalls` is scraped as
+`relay_upstream_stalls_total` with only `reason=read_idle|low_progress`, and
+`relay.active.oldest.age` is scraped as the unlabeled
+`relay_active_oldest_age_seconds`. Invalid stall reasons are dropped. Neither
+family carries a URL, key, digest, IP or error-text label.
 
 ### 4. Fixed label vocabularies, bounded by design
 
@@ -197,6 +204,15 @@ own — the prefetch scheduler's lock for its numbers. `capacity` is the store's
 budget (`cache.max_size`), not filesystem size. Eviction counters count
 capacity-LRU removals only, excluding explicit `Delete`, `relay prune` and the
 startup reconcile baseline.
+
+ADR 0022's active-oldest-age gauge follows the same memory-only rule. It reads
+the active manager's snapshot and computes the maximum age from each acquireable,
+unfinished `Entry.created`, excluding published/failed residual readers and never
+using `StalledTime`, response headers, scratch files or the store. An absent
+manager and a panicking snapshot provider both leave a present zero gauge; the
+panic never escapes into a scrape or proxy request. The upstream-stall counter
+is process-scoped and is written once at a body watchdog's only stall
+transition, not by each layer that observes the resulting error.
 
 A scrape every fifteen seconds must not become the relay's most expensive client,
 so monitoring load has to be independent of fleet size and store size. Counters are

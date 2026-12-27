@@ -41,6 +41,42 @@ func TestPrefetchBounds(t *testing.T) {
 	}
 }
 
+func TestUpstreamBodyConfigNormalizationAndEnv(t *testing.T) {
+	v := viper.New()
+	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
+	v.AutomaticEnv()
+
+	cfg := upstreamBodyConfigFrom(v)
+	if cfg.ReadIdleTimeout != DefaultUpstreamReadIdleTimeout ||
+		cfg.LowProgressWindow != DefaultUpstreamLowProgressWindow ||
+		cfg.LowProgressMinBytes != DefaultUpstreamLowProgressMinBytes {
+		t.Fatalf("zero defaults = %+v", cfg)
+	}
+
+	v.Set("upstream.read_idle_timeout", -time.Second)
+	v.Set("upstream.low_progress_window", 0)
+	v.Set("upstream.low_progress_min_bytes", -1)
+	cfg = upstreamBodyConfigFrom(v)
+	if cfg.ReadIdleTimeout != DefaultUpstreamReadIdleTimeout ||
+		cfg.LowProgressWindow != DefaultUpstreamLowProgressWindow ||
+		cfg.LowProgressMinBytes != -1 {
+		t.Fatalf("non-positive normalization = %+v", cfg)
+	}
+
+	// A fresh Viper avoids explicit Set values shadowing the environment.
+	v = viper.New()
+	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
+	v.AutomaticEnv()
+	t.Setenv("UPSTREAM_READ_IDLE_TIMEOUT", "250ms")
+	t.Setenv("UPSTREAM_LOW_PROGRESS_WINDOW", "2m")
+	t.Setenv("UPSTREAM_LOW_PROGRESS_MIN_BYTES", "1048576")
+	cfg = upstreamBodyConfigFrom(v)
+	if cfg.ReadIdleTimeout != 250*time.Millisecond ||
+		cfg.LowProgressWindow != 2*time.Minute || cfg.LowProgressMinBytes != 1<<20 {
+		t.Fatalf("environment config = %+v", cfg)
+	}
+}
+
 func TestConfigDirEnvIsSingleSourceOfTruth(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("RELAY_CONFIG_DIR", dir)
@@ -382,6 +418,9 @@ func TestActiveCacheConfigDefaults(t *testing.T) {
 	if cfg.IdleTimeout != DefaultActiveIdleTimeout {
 		t.Errorf("idle timeout = %v, want %v", cfg.IdleTimeout, DefaultActiveIdleTimeout)
 	}
+	if cfg.MaxAge != DefaultActiveMaxAge {
+		t.Errorf("max age = %v, want %v", cfg.MaxAge, DefaultActiveMaxAge)
+	}
 	if cfg.DiskWaterMark != 0 {
 		t.Errorf("water mark = %d, want 0", cfg.DiskWaterMark)
 	}
@@ -423,6 +462,7 @@ cache:
   active_capacity: 512MiB
   active_max_entries: 32
   active_idle_timeout: 5m
+  active_max_age: 12h
   disk_water_mark: 1GiB
 `
 	if err := v.ReadConfig(strings.NewReader(raw)); err != nil {
@@ -445,6 +485,9 @@ cache:
 	if cfg.IdleTimeout != 5*time.Minute {
 		t.Errorf("idle timeout = %v", cfg.IdleTimeout)
 	}
+	if cfg.MaxAge != 12*time.Hour {
+		t.Errorf("max age = %v", cfg.MaxAge)
+	}
 	if cfg.DiskWaterMark != 1<<30 {
 		t.Errorf("water mark = %d", cfg.DiskWaterMark)
 	}
@@ -465,6 +508,7 @@ func TestActiveCacheConfigEnv(t *testing.T) {
 	t.Setenv("CACHE_ACTIVE_CAPACITY", "64MiB")
 	t.Setenv("CACHE_ACTIVE_MAX_ENTRIES", "128")
 	t.Setenv("CACHE_ACTIVE_IDLE_TIMEOUT", "30m")
+	t.Setenv("CACHE_ACTIVE_MAX_AGE", "8h")
 	t.Setenv("CACHE_DISK_WATER_MARK", "2GiB")
 
 	cfg, err := activeCacheConfigFrom(freshCacheViper())
@@ -482,6 +526,9 @@ func TestActiveCacheConfigEnv(t *testing.T) {
 	}
 	if cfg.IdleTimeout != 30*time.Minute {
 		t.Errorf("idle timeout = %v", cfg.IdleTimeout)
+	}
+	if cfg.MaxAge != 8*time.Hour {
+		t.Errorf("max age = %v", cfg.MaxAge)
 	}
 	if cfg.DiskWaterMark != 2<<30 {
 		t.Errorf("water mark = %d", cfg.DiskWaterMark)
@@ -533,6 +580,9 @@ func TestActiveCacheConfigRejectsInvalid(t *testing.T) {
 		{"idle timeout zero", "cache.active_idle_timeout", "0s"},
 		{"idle timeout negative", "cache.active_idle_timeout", "-5m"},
 		{"idle timeout not a duration", "cache.active_idle_timeout", "soon"},
+		{"max age zero", "cache.active_max_age", "0s"},
+		{"max age negative", "cache.active_max_age", "-5m"},
+		{"max age not a duration", "cache.active_max_age", "eventually"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

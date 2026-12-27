@@ -4,7 +4,9 @@ import (
 	"context"
 	"net/http"
 	"sync"
+	"time"
 
+	"github.com/mirror-db/mirror-db/tools/relay/activecache"
 	"github.com/mirror-db/mirror-db/tools/relay/hashstore"
 	"github.com/mirror-db/mirror-db/tools/relay/telemetry"
 )
@@ -232,6 +234,28 @@ func registerStoreSnapshot(provider storeSnapshotRegistrar, store *hashstore.Sto
 			Evictions:    int64(st.Evictions),
 			EvictedBytes: int64(st.EvictedBytes),
 		}
+	})
+}
+
+// activeSnapshotRegistrar is the provider method the active-age gauge needs.
+type activeSnapshotRegistrar interface {
+	SetActiveSnapshotProvider(func() telemetry.ActiveSnapshot)
+}
+
+// registerActiveSnapshot wires the gauge to the manager's memory-only view of
+// acquireable unfinished entries. Entry.created, not StalledTime, supplies age.
+func registerActiveSnapshot(provider activeSnapshotRegistrar, active *activecache.Manager) {
+	if provider == nil || active == nil {
+		return
+	}
+	provider.SetActiveSnapshotProvider(func() telemetry.ActiveSnapshot {
+		var oldest time.Duration
+		for _, entry := range active.Snapshot() {
+			if entry.Age > oldest {
+				oldest = entry.Age
+			}
+		}
+		return telemetry.ActiveSnapshot{OldestAge: oldest}
 	})
 }
 

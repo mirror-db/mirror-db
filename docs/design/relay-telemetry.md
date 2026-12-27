@@ -16,14 +16,14 @@
 
 - 固定 `GET|HEAD /.mirror-relay/metrics`，由 OTel Prometheus exporter 输出标准 Prometheus 文本，供 Prometheus/VictoriaMetrics 直接抓取；`HEAD` 与 `GET` 同一响应头，无 body。
 - 使用独立长期 Bearer token（`metrics.token` / `METRICS_TOKEN`），与 `secret.key`、控制面 JWT 分离，可独立轮换。
-- 整个 `/.mirror-relay` 根由 relay 本地保留：已注册端点（`cert-pack`、`mirrors`、`pool`、`metrics`）保持各自鉴权；精确根、尾斜杠、双斜杠、更深路径和大小写变体都由 relay 本地返回 `404`，绝不携带 `Authorization` 转发上游。token 为空白时精确 metrics 路径也返回 `404`；配置 token 后只有精确路径参与鉴权/scrape。
+- 整个 `/.mirror-relay` 根由 relay 本地保留：已注册端点（`cert-pack`、`mirrors`、`pool`、`active`、`active/fail`、`metrics`）保持各自鉴权；精确根、尾斜杠、双斜杠、更深路径和大小写变体都由 relay 本地返回 `404`，绝不携带 `Authorization` 转发上游。token 为空白时精确 metrics 路径也返回 `404`；配置 token 后只有精确路径参与鉴权/scrape。
 - token 不匹配或缺失返回 `401`，比较为常量时间，响应体不含任何指标内容；非 `GET`/`HEAD` 返回 `405`。
 - 该端点与控制面 `/.mirror-relay/*` 一样不走镜像路由；它自身的请求不计入任何请求/字节指标，其 `/` 子树也不会带着 `Authorization` 落入上游代理。
 - 独立 `MeterProvider` + Prometheus exporter，不读写全局 provider。全程只有一个监听端口。
 
 ## 指标清单
 
-OTel 名称是代码里的名字；抓取名由 exporter 按标准后缀规则显式转换：counter 加 `_total`，以秒计的 histogram 加 `_seconds`（并展开 `_bucket`/`_sum`/`_count`），gauge 保持原名。名称里已带 `.bytes` 的字节量不重复追加字节单位。契约测试断言最终抓取名，不只断言代码常量。
+OTel 名称是代码里的名字；抓取名由 exporter 按标准后缀规则显式转换：counter 加 `_total`，以秒计的 histogram/gauge 加 `_seconds`（histogram 并展开 `_bucket`/`_sum`/`_count`），gauge 保持其余名称。名称里已带 `.bytes` 的字节量不重复追加字节单位。契约测试断言最终抓取名，不只断言代码常量。当前固定清单为 **19 个 instrument family**。
 
 | OTel 名称 | 抓取名 | 类型 | 标签 | 含义 |
 |---|---|---|---|---|
@@ -31,6 +31,8 @@ OTel 名称是代码里的名字；抓取名由 exporter 按标准后缀规则�
 | `relay.response.bytes` | `relay_response_bytes_total` | counter | `mirror`, `outcome` | 客户端实际收到的响应 body 字节 |
 | `relay.request.duration` | `relay_request_duration_seconds` | histogram | `mirror` | 单次请求从接收到 handler 结束的时长，不叠加 outcome |
 | `relay.upstream.bytes` | `relay_upstream_bytes_total` | counter | `mirror`, `source`（`source=manifest` 时省略 `mirror`） | 从上游读到的 body 字节，按取数来源分开 |
+| `relay.upstream.stalls` | `relay_upstream_stalls_total` | counter | `reason`（仅 `read_idle` / `low_progress`） | body watchdog 中止的上游 body，每个 body 只记一次 |
+| `relay.active.oldest.age` | `relay_active_oldest_age_seconds` | gauge | — | `byKey` 中最老可 Acquire、未完成 active assembly 从 `Entry.created` 起算的年龄 |
 | `relay.cache.fallback` | `relay_cache_fallback_total` | counter | `mirror`, `reason` | 回退事件数：一次请求可有多个不同 reason |
 | `relay.storage.objects` | `relay_storage_objects` | gauge | — | 存储中 body 记录数（按真实 SHA-256，一个 body 一条） |
 | `relay.storage.variants` | `relay_storage_variants` | gauge | — | 已存 URL variant 记录数 |
@@ -109,6 +111,12 @@ Resource 与 exporter 元数据：
 - 后台 prefetch 产生的上游字节只进 `relay.upstream.bytes`，永不计入客户端字节。
 - `source` 区分这次上游传输由哪类工作发起：前台透传回源、缓存链路回源（MISS 与重验）、后台 prefetch、manifest 同步。manifest 同步没有 mirror 归属，因此不带 `mirror` 标签。
 
+## Upstream stall 与 active age
+
+- `relay.upstream.stalls` 只在 body watchdog 的唯一状态迁移处计数；active/tiered、普通缓存与客户端读取层不重复记。`read_idle` 是实际 pending `Body.Read` 超过读空闲阈值，`low_progress` 只累计 pending Read 的时长，所有读与读之间的下游间隔都暂停且不计时；累计达到完整窗口仍低于字节阈值才判 stall。客户端主动 Close/cancel、短至 1s 或长至数分钟的 ResponseWriter 背压都不是 stall。
+- `reason` 是封闭枚举；其他值直接丢弃，不生成样本。URL、key、digest、上游 IP、客户端地址和错误文本永远不作为标签。
+- `relay.active.oldest.age` 每次 scrape 只读 active manager 内存快照，取 `byKey` 中仍可 Acquire 的未完成 entry 的 `created` 年龄最大值，不使用 `StalledTime`，不包含 published/failed 但尚有 reader 的残留 entry，也不读取 scratch、bbolt、响应头或对象存储。没有 manager/entry 时 family 仍存在且值为 0；provider panic 同样隔离为 0。
+
 ## 存储与 prefetch 状态
 
 - 存储 gauge 在 scrape 时从内存快照读取：不读 bbolt、不发对象存储请求、不扫描目录，也不执行启动 reconcile。
@@ -150,7 +158,9 @@ Resource 与 exporter 元数据：
 14. 重启后所有 counter 归零、gauge 反映新进程状态；持久化文件与共享桶都不出现遥测数据。
 15. 流式交付、Range、协议升级与客户端中断的字节与状态码不因响应包装改变；`Flush`/`Hijack`/`ReadFrom`/`Unwrap` 仍可用。
 16. 完整 Go `-race`、`vet`、`build` 与 `go mod tidy` 通过。
+17. 故障注入覆盖响应头后完全卡住、连续一字节滴流、正常慢流、ResponseWriter 背压、客户端取消与 Close；stall counter 每 body 只增加一次且 reason 严格封闭，普通路径不写缓存，active entry 立即不可重新加入且不发布不完整 body。
+18. active age 从 `created` 计算；max age 即使有引用也会受控 abort，等待者醒来而 scratch 等引用释放；snapshot provider panic 时 gauge family 存在且为 0，scrape 不做 I/O。
 
 ## 状态
 
-已完成（2026-12-01；代码与测试落地，未部署验证）。决策见 [ADR 0020](../adr/0020-relay-telemetry.md)。
+ADR 0020 的 17 项契约已完成（2026-12-01）；ADR 0022 在代码与测试中扩展到 19 项并加入 upstream stall / active age（2026-12-27）。未声明部署验证。决策见 [ADR 0020](../adr/0020-relay-telemetry.md) 与 [ADR 0022](../adr/0022-upstream-body-liveness-and-failure-isolation.md)。

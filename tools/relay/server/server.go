@@ -42,6 +42,8 @@ type Server struct {
 	baseDomains []string
 	proxy       *httputil.ReverseProxy
 
+	upstreamBody config.UpstreamBodyConfig
+
 	// Routers (gorilla/mux, SkipClean preserves raw paths like OCI digests)
 	Router     *mux.Router // HTTPS (all requests)
 	HTTPRouter *mux.Router // HTTP (keepHTTP + redirect)
@@ -175,10 +177,11 @@ func NewServer() (*Server, error) {
 	httpClient := &http.Client{Transport: transport}
 
 	s := &Server{
-		upstream:    u,
-		client:      httpClient,
-		edge:        edge,
-		baseDomains: config.AllDomainNames(),
+		upstream:     u,
+		client:       httpClient,
+		edge:         edge,
+		baseDomains:  config.AllDomainNames(),
+		upstreamBody: config.GetUpstreamBodyConfig(),
 
 		logImmutableMiss: config.GetCacheLogImmutableMiss(),
 	}
@@ -255,6 +258,7 @@ func NewServer() (*Server, error) {
 				Capacity:      activeCfg.Capacity,
 				MaxEntries:    activeCfg.MaxEntries,
 				IdleTimeout:   activeCfg.IdleTimeout,
+				MaxAge:        activeCfg.MaxAge,
 				DiskWaterMark: activeCfg.DiskWaterMark,
 				Store:         store,
 			})
@@ -262,8 +266,9 @@ func NewServer() (*Server, error) {
 				log.Printf("active cache disabled: %v", activeErr)
 			} else {
 				s.active = manager
-				log.Printf("active cache: dir=%s capacity=%d max_entries=%d idle_timeout=%s",
-					activeCfg.Dir, activeCfg.Capacity, activeCfg.MaxEntries, activeCfg.IdleTimeout)
+				registerActiveSnapshot(s.telemetry, manager)
+				log.Printf("active cache: dir=%s capacity=%d max_entries=%d idle_timeout=%s max_age=%s",
+					activeCfg.Dir, activeCfg.Capacity, activeCfg.MaxEntries, activeCfg.IdleTimeout, activeCfg.MaxAge)
 			}
 		}
 	}
@@ -306,6 +311,8 @@ func (s *Server) buildRouters() {
 	relayRouter.Handle("/cert-pack", g.Wrap(certsrv.New(CertMagicStorage())))
 	relayRouter.Handle("/mirrors", g.Wrap(http.HandlerFunc(s.handleMirrors)))
 	relayRouter.Handle("/pool", g.Wrap(http.HandlerFunc(s.handlePool)))
+	relayRouter.Handle("/active", withNoStore(g.Wrap(http.HandlerFunc(s.handleActive))))
+	relayRouter.Handle("/active/fail", withNoStore(g.Wrap(http.HandlerFunc(s.handleActiveFail))))
 	// The scrape endpoint has its own bearer token, not the JWT guard: a
 	// Prometheus config carries one static credential and must not depend on
 	// secret.key. The exact path is authenticated; the rest of the reserved
@@ -462,10 +469,12 @@ func (s *Server) newReverseProxy() *httputil.ReverseProxy {
 // source=proxy, the cache chain overwrites it with source=cache before sending.
 func (s *Server) upstreamTransport() http.RoundTripper {
 	base := s.fixedTransport()
-	if observer := s.upstreamObserver(); observer != nil {
-		return telemetry.NewUpstreamTransport(base, observer)
+	upstreamObserver := s.upstreamObserver()
+	if upstreamObserver != nil {
+		base = telemetry.NewUpstreamTransport(base, upstreamObserver)
 	}
-	return base
+	stallObserver, _ := upstreamObserver.(upstreamStallObserver)
+	return newUpstreamWatchdogTransport(base, s.upstreamBody, stallObserver)
 }
 
 // fixedTransport is the unrouted transport: an explicit route when one is

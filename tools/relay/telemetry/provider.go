@@ -54,6 +54,8 @@ const (
 	metricResponseBytes       = "relay.response.bytes"
 	metricRequestDuration     = "relay.request.duration"
 	metricUpstreamBytes       = "relay.upstream.bytes"
+	metricUpstreamStalls      = "relay.upstream.stalls"
+	metricActiveOldestAge     = "relay.active.oldest.age"
 	metricCacheFallback       = "relay.cache.fallback"
 	metricStorageObjects      = "relay.storage.objects"
 	metricStorageVariants     = "relay.storage.variants"
@@ -120,6 +122,7 @@ type Provider struct {
 	mu         sync.RWMutex
 	storeFn    func() StoreSnapshot
 	prefetchFn func() PrefetchSnapshot
+	activeFn   func() ActiveSnapshot
 
 	// shutdownOnce makes Close idempotent: the SDK rejects a second reader
 	// shutdown, and a repeated Server.Close must stay silent rather than print
@@ -135,6 +138,7 @@ type instruments struct {
 	responseBytes       metric.Int64Counter
 	requestDuration     metric.Float64Histogram
 	upstreamBytes       metric.Int64Counter
+	upstreamStalls      metric.Int64Counter
 	cacheFallback       metric.Int64Counter
 	prefetchRuns        metric.Int64Counter
 	prefetchRefusals    metric.Int64Counter
@@ -180,7 +184,7 @@ func New(cfg Config) (*Provider, error) {
 	p.configured = p.token != ""
 	p.handler = newMetricsHandler(p, registry)
 
-	inst, err := newInstruments(mp.Meter(instrumentationName), p.storeValues, p.prefetchValues)
+	inst, err := newInstruments(mp.Meter(instrumentationName), p.storeValues, p.prefetchValues, p.activeValues)
 	if err != nil {
 		// Nothing has been registered yet that could outlive this provider;
 		// shut the reader down so its goroutine does not linger.
@@ -192,12 +196,13 @@ func New(cfg Config) (*Provider, error) {
 	return p, nil
 }
 
-// newInstruments creates the complete instrument set. The two snapshot
-// functions are the observable-gauge callbacks' only data source.
+// newInstruments creates the complete instrument set. The snapshot functions
+// are the observable-gauge callbacks' only data source.
 func newInstruments(
 	meter metric.Meter,
 	store func() (StoreSnapshot, bool),
 	prefetch func() (PrefetchSnapshot, bool),
+	active func() (ActiveSnapshot, bool),
 ) (instruments, error) {
 	var (
 		ins instruments
@@ -222,6 +227,22 @@ func newInstruments(
 	if ins.upstreamBytes, err = meter.Int64Counter(metricUpstreamBytes,
 		metric.WithUnit("By"),
 		metric.WithDescription("Body bytes actually read from upstream, by source.")); err != nil {
+		return instruments{}, err
+	}
+	if ins.upstreamStalls, err = meter.Int64Counter(metricUpstreamStalls,
+		metric.WithDescription("Upstream response bodies aborted by the liveness watchdog, by reason.")); err != nil {
+		return instruments{}, err
+	}
+	if _, err = meter.Int64ObservableGauge(metricActiveOldestAge,
+		metric.WithUnit("s"),
+		metric.WithDescription("Age of the oldest acquireable unfinished active assembly."),
+		metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+			if snap, ok := active(); ok {
+				age := max(snap.OldestAge, time.Duration(0))
+				o.Observe(int64(age / time.Second))
+			}
+			return nil
+		})); err != nil {
 		return instruments{}, err
 	}
 	if ins.cacheFallback, err = meter.Int64Counter(metricCacheFallback,
@@ -422,6 +443,16 @@ func (p *Provider) SetPrefetchSnapshotProvider(fn func() PrefetchSnapshot) {
 	p.mu.Unlock()
 }
 
+// SetActiveSnapshotProvider registers the reader the active-age gauge polls.
+func (p *Provider) SetActiveSnapshotProvider(fn func() ActiveSnapshot) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.activeFn = fn
+	p.mu.Unlock()
+}
+
 // storeValues calls the registered provider. No provider reports zeros so the
 // gauge names exist before the cache is opened. A panicking provider also
 // reports zeros: one broken component must not drop a whole family from the
@@ -452,6 +483,23 @@ func (p *Provider) prefetchValues() (snap PrefetchSnapshot, ok bool) {
 	defer func() {
 		if recover() != nil {
 			snap, ok = PrefetchSnapshot{}, true
+		}
+	}()
+	return fn(), true
+}
+
+// activeValues mirrors storeValues for the active manager. A panic reports a
+// present zero gauge and never escapes into a scrape or a proxy request.
+func (p *Provider) activeValues() (snap ActiveSnapshot, ok bool) {
+	p.mu.RLock()
+	fn := p.activeFn
+	p.mu.RUnlock()
+	if fn == nil {
+		return ActiveSnapshot{}, true
+	}
+	defer func() {
+		if recover() != nil {
+			snap, ok = ActiveSnapshot{}, true
 		}
 	}()
 	return fn(), true
@@ -504,6 +552,18 @@ func (p *Provider) RecordUpstreamBytes(source Source, mirror string, n int64) {
 		attrs = append(attrs, attribute.String("mirror", mirror))
 	}
 	p.inst.upstreamBytes.Add(context.Background(), n, metric.WithAttributeSet(attribute.NewSet(attrs...)))
+}
+
+// RecordUpstreamStall counts one body aborted by the watchdog. The body owns
+// this call at its single state transition, so layered readers cannot multiply
+// the event.
+func (p *Provider) RecordUpstreamStall(reason StallReason) {
+	if p == nil || !reason.valid() {
+		return
+	}
+	p.inst.upstreamStalls.Add(context.Background(), 1, metric.WithAttributes(
+		attribute.String("reason", string(reason)),
+	))
 }
 
 // ObserveRun records one completed background refresh.

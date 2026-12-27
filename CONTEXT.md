@@ -112,6 +112,25 @@ The value of `X-MDB-Relay-Host` — the outermost relay's base domain as seen by
 the end user. Untrusted input: anyone can set it, so it may only shape URLs
 returned to the client, never grant access.
 
+### Upstream stall
+
+Loss of progress while reading an upstream response body, distinct from a client
+cancellation or downstream backpressure. A stall describes the transfer, not a
+whole upstream service or every future request to it.
+
+### Body watchdog
+
+The relay's observation of pending upstream body reads and their byte progress.
+It distinguishes an **upstream stall** from a response that is merely waiting
+for downstream demand; it is not a whole-request timeout.
+
+### Active assembly deadline
+
+An absolute lifetime bound for an unfinished **immutable active assembly**.
+Unlike an idle deadline, it applies while readers still hold references. Its
+expiry aborts the incomplete assembly rather than publishing it or invalidating
+an already complete cached object.
+
 ### Relay directive
 
 A response header (`X-MDB-Relay`) by which an upstream tells the relay how to

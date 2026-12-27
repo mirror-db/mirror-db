@@ -79,6 +79,9 @@ func TestInternalPrefixIsLocalOnly(t *testing.T) {
 		"/.mirror-relay/cert-pack/",
 		"/.mirror-relay/mirrors/",
 		"/.mirror-relay/pool/",
+		"/.mirror-relay/active/",
+		"/.mirror-relay/active/fail/",
+		"/.mirror-relay/active/fail/extra",
 		"/.mirror-relay/metrics/",
 		"/.mirror-relay/metrics/extra",
 		"/.mirror-relay/unknown",
@@ -105,7 +108,7 @@ func TestInternalPrefixIsLocalOnly(t *testing.T) {
 		s.telemetry = p
 
 		// Known control-plane endpoints keep their own authentication.
-		for _, target := range []string{"/.mirror-relay/cert-pack", "/.mirror-relay/mirrors", "/.mirror-relay/pool"} {
+		for _, target := range []string{"/.mirror-relay/cert-pack", "/.mirror-relay/mirrors", "/.mirror-relay/pool", "/.mirror-relay/active", "/.mirror-relay/active/fail"} {
 			if rec := httpsRequest(http.MethodGet, target, ""); rec.Code != http.StatusUnauthorized {
 				t.Fatalf("%s unauthenticated = %d, want 401", target, rec.Code)
 			}

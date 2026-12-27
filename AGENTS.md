@@ -738,7 +738,8 @@ reaching upstreams directly. Mounted in [server/index.ts](server/index.ts) via
 - [docs/adr/](docs/adr/) — decisions, including rejected ones (0001 mirror
   kinds, 0005 registry token realm scope, 0006 external probes, 0013 one
   Worker-owned APT index, 0014 demand-driven prefetch, 0015 the `immutable`
-  policy field, 0016 the immutable active cache). A rejected ADR keeps the
+  policy field, 0016 the immutable active cache, 0022 upstream body liveness
+  and active-assembly failure isolation). A rejected ADR keeps the
   reasoning so it is not re-proposed from scratch.
 - [docs/design/](docs/design/) — design and audit references for immutable path
   coverage and the relay telemetry contract.
@@ -876,6 +877,9 @@ upstream:
   url: "https://mirs.uk"
   # disguise_port: 344       # connect via SSH-disguised TLS
   # proxy: ""                # http(s)/socks5 proxy; bypasses edge selection
+  # read_idle_timeout: 10s   # pending Body.Read limit; <=0 uses default
+  # low_progress_window: 60s # accumulated pending-Read time; <=0 uses default
+  # low_progress_min_bytes: 524288 # <0 disables, 0 uses default (512KiB)
 
 cf:                          # edge selection; every key is optional
   # latency_capacity: 64     # entries held in the latency pool
@@ -908,6 +912,7 @@ cache:                       # content store + request cache; disabled while dir
   #                        # default cache.max_size, never above it
   # active_max_entries: 64 # CACHE_ACTIVE_MAX_ENTRIES; live assemblies
   # active_idle_timeout: 10m  # CACHE_ACTIVE_IDLE_TIMEOUT; idle entry lifetime
+  # active_max_age: 6h        # CACHE_ACTIVE_MAX_AGE; absolute unfinished-entry limit
   # s3:                    # optional shared RustFS bucket; bodies leave local disk
   #   bucket: mirror-cache       # S3_BUCKET
   #   endpoint: https://rustfs.internal:9000  # S3_ENDPOINT (required with bucket)
@@ -934,7 +939,7 @@ acme:
 Cache keys have their own env names, unlike the dotted-key default:
 `CACHE_DIR`, `CACHE_CAPACITY`, `CACHE_MAX_SIZE`, `CACHE_DISK_WATER_MARK`,
 `CACHE_ACTIVE_CAPACITY`, `CACHE_ACTIVE_MAX_ENTRIES`,
-`CACHE_ACTIVE_IDLE_TIMEOUT`, `S3_BUCKET`, `S3_ENDPOINT`, `S3_PREFIX`,
+`CACHE_ACTIVE_IDLE_TIMEOUT`, `CACHE_ACTIVE_MAX_AGE`, `S3_BUCKET`, `S3_ENDPOINT`, `S3_PREFIX`,
 `S3_REGION`. `CACHE_LOG_IMMUTABLE_MISS` (`cache.log_immutable_miss`, default
 `false`) is the opt-in diagnostic described under the relay request cache; it is
 read at startup, so it needs a restart, and no path is scanned while it is off.
@@ -946,8 +951,8 @@ shares that switch: its own settings are validated only when a manager is built,
 so a bad value logs `active cache disabled` and leaves the ordinary chain
 working. Its defaults are `active_capacity` = `cache.max_size` (a larger value is
 rejected, because a body above the store's per-body cap could never be adopted),
-`active_max_entries` = 64, `active_idle_timeout` = 10m, and
-`disk_water_mark` = 0 (disabled). An explicit `0` for
+`active_max_entries` = 64, `active_idle_timeout` = 10m, `active_max_age` = 6h,
+and `disk_water_mark` = 0 (disabled). An explicit `0` for
 `active_capacity` or `active_max_entries` disables the active segment while
 leaving the passive store enabled; those zeros are only an explicit switch, not
 a default. Prefetch is created only when the store
@@ -957,6 +962,13 @@ to the default 4 / 4096. `metrics.token` needs no explicit binding: the
 dots-to-underscores replacer maps it to `METRICS_TOKEN`; it is trimmed, and an
 empty value disables the scrape endpoint locally without disabling metric
 collection.
+
+`upstream.read_idle_timeout` (`UPSTREAM_READ_IDLE_TIMEOUT`, default 10s),
+`upstream.low_progress_window` (`UPSTREAM_LOW_PROGRESS_WINDOW`, default 60s) and
+`upstream.low_progress_min_bytes` (`UPSTREAM_LOW_PROGRESS_MIN_BYTES`, default
+512KiB) use the dots-to-underscores mapping too. Non-positive timeout/window
+values select the default; a zero byte threshold selects 512KiB, while a
+negative threshold disables low-progress detection only.
 
 ### Upstream transport
 
@@ -1093,10 +1105,29 @@ CI builds the relay normally, and the image no longer copies a local module.
 
 **No `http.Client.Timeout`.** It caps the *whole* request including body read,
 so any download longer than the timeout is cut mid-stream (e.g. a 755MB ISO at
-1MB/s dies at ~30s). Streaming proxies must bound only the setup phases:
+1MB/s dies at ~30s). Streaming proxies bound setup and progress separately:
 `TLSHandshakeTimeout` + `ResponseHeaderTimeout` (30s) on the proxy/disguise
-transports, `DialTimeout` (5s) inside the edge engine. Once response headers
-arrive, transfer runs untimed.
+transports, `DialTimeout` (5s) inside the edge engine, and the ADR 0022 body
+watchdog after headers. `Server.upstreamTransport()` places that watchdog
+**outside** telemetry, so raw/cache/ReverseProxy, active seed, adapter Range and
+prefetch bodies are protected even when metrics are disabled; the independent
+manifest client is unchanged. `fixedTransport`/`policyTransport` keep their
+identity semantics.
+
+The watchdog arms read-idle only around an actual pending `Body.Read`; expiry
+closes the underlying body and returns an `errors.Is`-recognizable
+`UpstreamStallError` (`read_idle`), never a wrapped context error. Low progress
+accumulates **only pending Read durations**: all between-Read downstream time is
+excluded regardless of length, and there is no wall-clock progress timer. A full
+60s of actual demand below the threshold is `low_progress`; reaching the
+threshold resets both counters. No pending Read adds no time and cannot stall.
+`Read`/`Close` are safe concurrently, Close is idempotent, stops the idle timer
+and unblocks without a stall, and post-abort bytes are discarded.
+A body logs/records its stall once. Stalls do not activate the active Range
+full-GET fallback (ordinary network errors keep it), and active terminal paths
+fail the entry before cancellation filtering. An ordinary incomplete response
+keeps its already-sent bytes but has `complete=false`, storage outcome false and
+no body/variant publication.
 
 ### Speedtest
 
@@ -1345,7 +1376,9 @@ this path diverges from the ordinary chain; a request that does not match
   range-refusing origin still completes a partial assembly. A failure after bytes
   were already delivered to the section (including a continuation fragment
   answered `200`) keeps the ordinary terminal semantics: it is not replayed from
-  byte zero.
+  byte zero. An `UpstreamStallError` is excluded from this complete-GET fallback,
+  so liveness detection never amplifies the failing upstream; ordinary network
+  read errors remain eligible.
 - **Publication.** A complete fragment is published through the hash store's
   adopt path: `hashstore.Adopt`, or `AdoptTrusted` when the adopter supports it
   and both PrefixSinks saw the whole extent. Either way the source must be a
@@ -1370,11 +1403,28 @@ this path diverges from the ordinary chain; a request that does not match
   stored header set, not the delivered one: a response that declared
   `immutable` persists the 365-day lifetime and is marked `Persistent`, while the
   first client already received the upstream `Cache-Control`.
-- **Limits.** `CACHE_ACTIVE_MAX_ENTRIES`, `CACHE_ACTIVE_CAPACITY` (known sizes
-  reserved at `Init`, one unknown-size entry admitted alone) and
-  `CACHE_ACTIVE_IDLE_TIMEOUT` (reaper on `StalledTime`) refuse new entries; an
-  admitted entry is never truncated. All three, plus the disk watermark, turn
-  into the ordinary upstream path.
+- **Limits and forced abort.** `CACHE_ACTIVE_MAX_ENTRIES` and
+  `CACHE_ACTIVE_CAPACITY` (known sizes reserved at `Init`, one unknown-size entry
+  admitted alone) refuse new entries and, like the disk watermark, fall back to
+  the ordinary upstream path. `CACHE_ACTIVE_IDLE_TIMEOUT` reaps an unreferenced
+  idle entry. `CACHE_ACTIVE_MAX_AGE` (default 6h) instead aborts an over-age
+  unfinished entry even with `refs>0`: `Entry.Fail` semantics remove the key and
+  wake waiters, then `Entry.abort` closes the PassiveCache to stop scheduler and
+  already-handed-off readers plus the adapter's pending source. Both run outside
+  `e.mu` and share a once with retirement; `PassiveCache.Close` does not close
+  Cache or Store. An admitted body is never truncated into a publication. This
+  controlled abort does **not** retire/reclaim scratch while readers hold refs.
+- **Snapshot and operations.** `Manager.Snapshot` copies only key-sorted `byKey`
+  entries that remain acquireable and unfinished: key, `created`/age, declared
+  size, state and refs, never headers. Published/failed residual readers are
+  excluded from operations and oldest-age telemetry.
+  `Manager.Fail(key, err) bool` performs the same controlled abort and returns
+  false for a missing key. JWT-guarded `GET /.mirror-relay/active` exposes
+  `{entries:[...]}`; `POST /.mirror-relay/active/fail` accepts a strict,
+  64-KiB-capped `{"key":"..."}` body and returns `{ok:true}`, 404 for an absent
+  key, 503 with no manager and 405+Allow otherwise. Responses are no-store, keys
+  stay out of URLs/logs, reserved-prefix variants remain local 404s, and
+  Authorization is never forwarded. No edge-pool write API exists.
 - **Close order.** `Server.Close` stops the active manager, then drains the
   server's detached work (the publication waiters and ordinary store tees), and
   only then closes the hash store: entries publish through `Adopt` and own
@@ -1538,8 +1588,8 @@ the build carries one).
   `405` for other methods, with `WWW-Authenticate: Bearer` and `no-store`; a
   successful scrape is `no-store` too.
 - **Reserved root.** The whole `/.mirror-relay` root is relay-owned on both
-  routers. Known endpoints (`cert-pack`, `mirrors`, `pool`) keep their JWT guard,
-  the exact metrics path keeps its bearer check, and every other path at that
+  routers. Known endpoints (`cert-pack`, `mirrors`, `pool`, `active`,
+  `active/fail`) keep their JWT guard, the exact metrics path keeps its bearer check, and every other path at that
   root or below it — doubled slashes, trailing slashes, deeper segments, case
   variants — is a local `404` + `no-store`. None is ever forwarded upstream, so
   an `Authorization` header cannot travel with a stray internal URL. The metrics
@@ -1552,14 +1602,22 @@ the build carries one).
   the detached publication task, with handler bytes/duration frozen at return.
   Fallback is event-scoped, not per request.
 - **Lifecycle.** Instruments are process-scoped; gauges poll the store's
-  `Stats()` and the prefetch scheduler's in-memory snapshot at scrape time (cheap,
-  no I/O). `Server.Close` drains background work, settles any still-pending
+  `Stats()`, the prefetch scheduler's snapshot and the active manager's
+  memory-only snapshot at scrape time (cheap, no I/O). Active oldest age is the
+  maximum `Entry.created` age across acquireable unfinished entries, not
+  `StalledTime` or published/failed residual readers; a missing/panicking provider reports
+  a present zero gauge. `Server.Close` drains background work, settles any still-pending
   request as `miss_unstored`, then shuts telemetry down last; a second `Close`
   is silent. A telemetry failure never changes a response.
-- **Contract and scope.** The 17-instrument family list, labels, units and bucket
-  sets live in [ADR 0020](docs/adr/0020-relay-telemetry.md) and
+- **Contract and scope.** The 19-instrument family list, labels, units and bucket
+  sets live in [ADR 0020](docs/adr/0020-relay-telemetry.md), extended by
+  [ADR 0022](docs/adr/0022-upstream-body-liveness-and-failure-isolation.md), and
   [Relay 遥测](docs/design/relay-telemetry.md); the exported Prometheus
-  names are pinned by tests, not only the OTel constants. OTLP, tracing,
+  names are pinned by tests, not only the OTel constants. P1 adds
+  `relay.upstream.stalls` (`relay_upstream_stalls_total`, sole closed label
+  `reason=read_idle|low_progress`, invalid values dropped) and
+  `relay.active.oldest.age` (`relay_active_oldest_age_seconds`, no labels).
+  Provider methods are nil-safe and observer panics are isolated. OTLP, tracing,
   Go/process collectors and external storage/dashboards are out of scope.
 
 ### `relay prune` — [tools/relay/prune.go](tools/relay/prune.go)
@@ -1604,9 +1662,15 @@ content is still fetchable upstream.
   stops the active manager before the store, drains detached work, settles
   leftover telemetry-pending requests and shuts telemetry down last. Internal
   endpoints: `/.mirror-relay/cert-pack`, `/.mirror-relay/mirrors`,
-  `/.mirror-relay/pool` (all JWT-guarded) and `/.mirror-relay/metrics` (bearer
+  `/.mirror-relay/pool`, `/.mirror-relay/active`,
+  `/.mirror-relay/active/fail` (all JWT-guarded) and `/.mirror-relay/metrics` (bearer
   token); every other path under that root is a local 404, never an upstream
   request.
+- `tools/relay/server/upstream_watchdog.go` — outermost upstream response-body
+  watchdog: pending-read idle timer, pending-time low-progress accounting, typed stall
+  errors, concurrency-safe idempotent Close and one observation per stall.
+  `active_ops.go` — strict JWT operations handlers for active snapshots and
+  controlled key aborts.
 - `tools/relay/server/cache.go` — request-cache chain: lookup, hits,
   revalidation, MISS tee-and-store, metadata commit, ambiguity cleanup, index
   hash-prediction delivery, and stale digest hits. A hit only negotiates coding
@@ -1632,8 +1696,8 @@ content is still fetchable upstream.
   lookup and cleanup identities, with `Accept-Encoding` excluded from every
   relay-visible dimension but never from the stored row.
 - `tools/relay/activecache/` — the in-process segment behind that path:
-  `manager.go` (key map, acquire/init/fail, entry and byte accounting, idle
-  reaper, close/retire), `entry.go` (one assembly, metadata, readers, publish
+  `manager.go` (key map, acquire/init/fail, entry and byte accounting, idle and
+  absolute-max-age reaping, memory Snapshot, controlled Fail/abort, close/retire), `entry.go` (one assembly, metadata, readers, publish
   settlement, `SetExpectation` for a URL-keyed entry with a response-declared
   digest), `store.go` (scratch file cache and the `tiered.Store` +
   `CacheHandoff` that publishes through `hashstore.Adopt`, or `AdoptTrusted` when
@@ -1799,6 +1863,19 @@ races; idempotent shutdown; the fixed/nil upstream transport; and the one-outcom
 vocabulary across real cache paths (hit, predicted, revalidations, stored/
 unstored misses, bypass including non-GET/HEAD, error), event-scoped fallbacks,
 prefetch runs/refusals and the active first-miss/joiner contract.
+
+P1 (ADR 0022) adds deterministic watchdog fault injection (headers plus a prefix
+then a blocked Read, continuous one-byte drip, healthy rolling progress, short and
+long client-consumption gaps with small upstream Read delays, blocked ResponseWriter backpressure, late post-timeout bytes,
+client cancellation and idempotent Close); ordinary and active incomplete-body
+publication refusal with exactly one stall observation; stall exclusion from
+Range full-GET amplification; active max-age abort with refs>0, waiter wakeup,
+same-key reacquire and scratch retention until Release; Manager.Fail/Snapshot;
+JWT active list/fail methods, strict 64-KiB JSON and reserved-prefix variants;
+and the 19-instrument scrape contract, invalid stall enum dropping, nil safety,
+active provider panic zero and server active-gauge wiring. Tests use
+`testing/synctest` or short injected timeouts, not production test hooks or real
+multi-second sleeps.
 
 Worker side (`pnpm test`, both vitest projects): `/relaytest` returns all eight
 cases with matching HEAD status/headers, relay-control merges without overriding

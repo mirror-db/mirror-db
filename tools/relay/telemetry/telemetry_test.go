@@ -105,6 +105,7 @@ func TestMetricContract(t *testing.T) {
 	p.RecordRequest("library/nginx", OutcomeHit, 123, 250*time.Millisecond)
 	p.RecordUpstreamBytes(SourceProxy, "dcr", 10)
 	p.RecordUpstreamBytes(SourceManifest, "", 7)
+	p.RecordUpstreamStall(StallReadIdle)
 	p.RecordFallback("debian", ReasonStorageError)
 	p.ObserveRun(PrefetchKindAPT, PrefetchResultNotModified, 2*time.Second)
 	p.ObserveRefusal(PrefetchKindNormal)
@@ -113,6 +114,9 @@ func TestMetricContract(t *testing.T) {
 	})
 	p.SetPrefetchSnapshotProvider(func() PrefetchSnapshot {
 		return PrefetchSnapshot{Leases: 7, Running: 8, Backoff: 9}
+	})
+	p.SetActiveSnapshotProvider(func() ActiveSnapshot {
+		return ActiveSnapshot{OldestAge: 12 * time.Second}
 	})
 
 	req := metricFor(t, p, "relay_requests_total", map[string]string{
@@ -155,6 +159,10 @@ func TestMetricContract(t *testing.T) {
 	if got := manifestUpstream.GetCounter().GetValue(); got != 7 {
 		t.Errorf("manifest upstream bytes = %v, want 7", got)
 	}
+	stall := metricFor(t, p, "relay_upstream_stalls_total", map[string]string{"reason": "read_idle"})
+	if got := stall.GetCounter().GetValue(); got != 1 {
+		t.Errorf("upstream stalls = %v, want 1", got)
+	}
 
 	fallback := metricFor(t, p, "relay_cache_fallback_total", map[string]string{
 		"mirror": "debian", "reason": "storage_error",
@@ -177,6 +185,7 @@ func TestMetricContract(t *testing.T) {
 		{"relay_prefetch_leases", 7},
 		{"relay_prefetch_running", 8},
 		{"relay_prefetch_backoff", 9},
+		{"relay_active_oldest_age_seconds", 12},
 	}
 	for _, c := range checks {
 		m := metricFor(t, p, c.name, map[string]string{})
@@ -208,6 +217,20 @@ func TestMetricContract(t *testing.T) {
 	})
 	if got := upperBounds(runDuration.GetHistogram()); !equalFloatSlices(got, prefetchRunBuckets) {
 		t.Errorf("prefetch duration buckets = %v, want %v", got, prefetchRunBuckets)
+	}
+
+	mfs, err := p.registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	families := 0
+	for _, mf := range mfs {
+		if mf.GetName() != "target_info" {
+			families++
+		}
+	}
+	if families != 19 {
+		t.Fatalf("metric family count = %d, want exactly 19 (gathered %d including target_info)", families, len(mfs))
 	}
 }
 
@@ -273,6 +296,7 @@ func TestUnconfiguredGaugesExist(t *testing.T) {
 		"relay_storage_capacity_bytes", "relay_storage_evictions_total",
 		"relay_storage_evicted_bytes_total", "relay_prefetch_leases",
 		"relay_prefetch_running", "relay_prefetch_backoff",
+		"relay_active_oldest_age_seconds",
 	} {
 		m := metricFor(t, p, name, map[string]string{})
 		var got float64
@@ -327,6 +351,7 @@ func TestPanickingProviderDoesNotFailScrape(t *testing.T) {
 	p := newTestProvider(t, Config{})
 	p.SetStoreSnapshotProvider(func() StoreSnapshot { panic("boom") })
 	p.SetPrefetchSnapshotProvider(func() PrefetchSnapshot { panic("boom") })
+	p.SetActiveSnapshotProvider(func() ActiveSnapshot { panic("boom") })
 
 	if _, err := p.registry.Gather(); err != nil {
 		t.Fatalf("gather after provider panic: %v", err)
@@ -336,6 +361,7 @@ func TestPanickingProviderDoesNotFailScrape(t *testing.T) {
 		"relay_storage_capacity_bytes", "relay_storage_evictions_total",
 		"relay_storage_evicted_bytes_total", "relay_prefetch_leases",
 		"relay_prefetch_running", "relay_prefetch_backoff",
+		"relay_active_oldest_age_seconds",
 	} {
 		m := metricFor(t, p, name, map[string]string{})
 		var got float64
@@ -408,6 +434,7 @@ func TestInvalidEnumsAreDropped(t *testing.T) {
 	p.RecordRequest("x", Outcome("evil"), 1, time.Millisecond)
 	p.RecordFallback("x", Reason("evil"))
 	p.RecordUpstreamBytes(Source("evil"), "x", 1)
+	p.RecordUpstreamStall(StallReason("evil"))
 	p.ObserveRun(PrefetchKind("evil"), PrefetchResult("evil"), time.Millisecond)
 	p.ObserveRefusal(PrefetchKind("evil"))
 
@@ -418,7 +445,7 @@ func TestInvalidEnumsAreDropped(t *testing.T) {
 	for _, mf := range mfs {
 		switch mf.GetName() {
 		case "relay_requests_total", "relay_cache_fallback_total",
-			"relay_upstream_bytes_total", "relay_prefetch_runs_total",
+			"relay_upstream_bytes_total", "relay_upstream_stalls_total", "relay_prefetch_runs_total",
 			"relay_prefetch_refusals_total":
 			if len(mf.GetMetric()) != 0 {
 				t.Errorf("%s recorded an invalid enum: %v", mf.GetName(), mf.GetMetric())
@@ -433,10 +460,12 @@ func TestProviderNilSafety(t *testing.T) {
 	p.RecordRequest("x", OutcomeHit, 1, time.Millisecond)
 	p.RecordFallback("x", ReasonStorageError)
 	p.RecordUpstreamBytes(SourceProxy, "x", 1)
+	p.RecordUpstreamStall(StallLowProgress)
 	p.ObserveRun(PrefetchKindNormal, PrefetchResultSuccess, time.Millisecond)
 	p.ObserveRefusal(PrefetchKindNormal)
 	p.SetStoreSnapshotProvider(func() StoreSnapshot { return StoreSnapshot{} })
 	p.SetPrefetchSnapshotProvider(func() PrefetchSnapshot { return PrefetchSnapshot{} })
+	p.SetActiveSnapshotProvider(func() ActiveSnapshot { return ActiveSnapshot{} })
 	if err := p.Shutdown(context.Background()); err != nil {
 		t.Fatalf("nil Shutdown: %v", err)
 	}

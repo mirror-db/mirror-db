@@ -31,6 +31,9 @@ func init() {
 	viper.SetDefault("relay.config_dir", "/etc/mirror-relay")
 
 	viper.SetDefault("upstream.url", "https://mirs.uk")
+	viper.SetDefault("upstream.read_idle_timeout", DefaultUpstreamReadIdleTimeout)
+	viper.SetDefault("upstream.low_progress_window", DefaultUpstreamLowProgressWindow)
+	viper.SetDefault("upstream.low_progress_min_bytes", DefaultUpstreamLowProgressMinBytes)
 
 	// Manifest refresh cadence. Zero is not a valid value: refusing to poll
 	// would silently stop policy distribution.
@@ -100,10 +103,52 @@ func GetDisguisePort() int         { return viper.GetInt("relay.disguise_port") 
 func GetUpstreamURL() string       { return viper.GetString("upstream.url") }
 func GetUpstreamDisguisePort() int { return viper.GetInt("upstream.disguise_port") }
 func GetUpstreamProxy() string     { return strings.TrimSpace(viper.GetString("upstream.proxy")) }
-func GetAcmeSource() string        { return viper.GetString("acme.source") }
-func GetAcmeEmail() string         { return viper.GetString("acme.email") }
-func GetAcmeCA() string            { return viper.GetString("acme.ca") }
-func GetAcmeAgree() bool           { return viper.GetBool("acme.agree") }
+
+// Upstream body liveness defaults. Non-positive timeouts/windows mean the
+// default, matching the prefetch bounds: a bad zero must not silently disable
+// liveness protection. A negative byte threshold disables low-progress
+// detection; zero selects the default threshold.
+const (
+	DefaultUpstreamReadIdleTimeout     = 10 * time.Second
+	DefaultUpstreamLowProgressWindow   = 60 * time.Second
+	DefaultUpstreamLowProgressMinBytes = int64(512 << 10)
+)
+
+// UpstreamBodyConfig bounds reads after upstream response headers arrive. It
+// deliberately has no whole-request timeout.
+type UpstreamBodyConfig struct {
+	ReadIdleTimeout     time.Duration
+	LowProgressWindow   time.Duration
+	LowProgressMinBytes int64
+}
+
+// GetUpstreamBodyConfig returns the normalised body-watchdog settings.
+func GetUpstreamBodyConfig() UpstreamBodyConfig {
+	return upstreamBodyConfigFrom(viper.GetViper())
+}
+
+func upstreamBodyConfigFrom(v *viper.Viper) UpstreamBodyConfig {
+	cfg := UpstreamBodyConfig{
+		ReadIdleTimeout:     v.GetDuration("upstream.read_idle_timeout"),
+		LowProgressWindow:   v.GetDuration("upstream.low_progress_window"),
+		LowProgressMinBytes: v.GetInt64("upstream.low_progress_min_bytes"),
+	}
+	if cfg.ReadIdleTimeout <= 0 {
+		cfg.ReadIdleTimeout = DefaultUpstreamReadIdleTimeout
+	}
+	if cfg.LowProgressWindow <= 0 {
+		cfg.LowProgressWindow = DefaultUpstreamLowProgressWindow
+	}
+	if cfg.LowProgressMinBytes == 0 {
+		cfg.LowProgressMinBytes = DefaultUpstreamLowProgressMinBytes
+	}
+	return cfg
+}
+
+func GetAcmeSource() string { return viper.GetString("acme.source") }
+func GetAcmeEmail() string  { return viper.GetString("acme.email") }
+func GetAcmeCA() string     { return viper.GetString("acme.ca") }
+func GetAcmeAgree() bool    { return viper.GetBool("acme.agree") }
 
 // GetMetricsToken returns the bearer token protecting the Prometheus endpoint at
 // /.mirror-relay/metrics. It is trimmed, and an empty result means the endpoint
@@ -209,6 +254,7 @@ const DefaultManifestSyncInterval = 10 * time.Minute
 const (
 	DefaultActiveMaxEntries  = 64
 	DefaultActiveIdleTimeout = 10 * time.Minute
+	DefaultActiveMaxAge      = 6 * time.Hour
 )
 
 // ActiveCacheConfig describes the local active (recently used) cache segment
@@ -224,6 +270,8 @@ type ActiveCacheConfig struct {
 	MaxEntries int
 	// IdleTimeout is how long an unused entry stays in the segment.
 	IdleTimeout time.Duration
+	// MaxAge bounds an unfinished assembly's lifetime, even while it has readers.
+	MaxAge time.Duration
 	// DiskWaterMark is the shared minimum free-bytes floor; 0 disables it.
 	DiskWaterMark int64
 }
@@ -249,6 +297,7 @@ func activeCacheConfigFrom(v *viper.Viper) (*ActiveCacheConfig, error) {
 		Capacity:      store.MaxSize,
 		MaxEntries:    DefaultActiveMaxEntries,
 		IdleTimeout:   DefaultActiveIdleTimeout,
+		MaxAge:        DefaultActiveMaxAge,
 		DiskWaterMark: store.DiskWaterMark,
 	}
 
@@ -293,6 +342,17 @@ func activeCacheConfigFrom(v *viper.Viper) (*ActiveCacheConfig, error) {
 			return nil, fmt.Errorf("CACHE_ACTIVE_IDLE_TIMEOUT %q must be positive", raw)
 		}
 		cfg.IdleTimeout = d
+	}
+
+	if raw := strings.TrimSpace(v.GetString("cache.active_max_age")); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil {
+			return nil, fmt.Errorf("CACHE_ACTIVE_MAX_AGE %q is not a duration: %w", raw, err)
+		}
+		if d <= 0 {
+			return nil, fmt.Errorf("CACHE_ACTIVE_MAX_AGE %q must be positive", raw)
+		}
+		cfg.MaxAge = d
 	}
 
 	return cfg, nil

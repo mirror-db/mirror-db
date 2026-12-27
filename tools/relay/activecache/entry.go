@@ -25,6 +25,25 @@ const (
 	stateClosed
 )
 
+func (s entryState) String() string {
+	switch s {
+	case statePending:
+		return "pending"
+	case stateInitializing:
+		return "initializing"
+	case stateReady:
+		return "ready"
+	case statePublished:
+		return "published"
+	case stateFailed:
+		return "failed"
+	case stateClosed:
+		return "closed"
+	default:
+		return "unknown"
+	}
+}
+
 // Entry is one immutable object being assembled. Acquire returns it with one
 // reference; call Release when the body is no longer needed. The creator must
 // call Init (or Fail) before other Acquire callers can proceed.
@@ -58,8 +77,9 @@ type Entry struct {
 
 	// retireScheduled is guarded by mu and keeps maybeRetire from spawning
 	// duplicate retirement goroutines.
-	retireScheduled bool
-	closeOnce       sync.Once
+	retireScheduled   bool
+	closeOnce         sync.Once
+	closeUpstreamOnce sync.Once
 
 	// accounted and unknown are guarded by the manager lock.
 	accounted int64
@@ -69,13 +89,14 @@ type Entry struct {
 func newEntry(m *Manager, key string) *Entry {
 	algo, digest := parseDigestKey(key)
 	return &Entry{
-		key:     key,
-		algo:    algo,
-		digest:  digest,
-		m:       m,
-		created: time.Now(),
-		ready:   make(chan struct{}),
-		settled: make(chan struct{}),
+		key:          key,
+		algo:         algo,
+		digest:       digest,
+		m:            m,
+		created:      time.Now(),
+		declaredSize: -1,
+		ready:        make(chan struct{}),
+		settled:      make(chan struct{}),
 	}
 }
 
@@ -314,13 +335,48 @@ func (e *Entry) Fail(err error) {
 	e.terminate(err)
 }
 
+// abort is the manager-owned forced termination path. It stops both the
+// PassiveCache (including readers already handed out by an HTTP adapter) and
+// the adapter's still-pending source. It never retires the entry directly:
+// existing readers keep their scratch file and accounting until refs drain.
+// Callers are the reaper or control plane, never a tiered callback.
+func (e *Entry) abort(err error) {
+	if err == nil {
+		err = ErrAborted
+	}
+	e.terminateInternal(err, true)
+	e.closeUpstream()
+}
+
+// closeUpstream stops scheduler/upstream readers and the pending source once.
+// PassiveCache.Close does not close Cache or Store; those remain reference-owned
+// and are handled by retire. No entry lock is held across either Close call.
+func (e *Entry) closeUpstream() {
+	e.closeUpstreamOnce.Do(func() {
+		e.mu.Lock()
+		pc, source := e.pc, e.source
+		e.mu.Unlock()
+		if pc != nil {
+			_ = pc.Close()
+		}
+		if source != nil {
+			_ = source.Close()
+		}
+	})
+}
+
 func (e *Entry) terminate(err error) {
+	e.terminateInternal(err, false)
+}
+
+func (e *Entry) terminateInternal(err error, retainInitializing bool) {
 	e.mu.Lock()
 	if e.state == stateFailed || e.state == stateClosed || e.state == statePublished {
 		e.mu.Unlock()
 		return
 	}
-	reclaim := e.pc == nil
+	pcNil := e.pc == nil
+	reclaim := pcNil && (!retainInitializing || e.refs == 0)
 	e.state = stateFailed
 	e.terminalErr = err
 	e.closeReadyLocked()
@@ -329,14 +385,13 @@ func (e *Entry) terminate(err error) {
 
 	e.markSettled()
 	e.m.removeKey(e)
-	if reclaim {
-		if cache != nil {
+	if pcNil && (!retainInitializing || reclaim) {
+		if reclaim && cache != nil {
 			_ = cache.Reclaim()
 		}
-		// admit may have succeeded before the scratch file was created. The
-		// reservation must be released whether or not there was a cache to
-		// reclaim; an initialized entry keeps its accounting until retire so a
-		// lingering reader's local bytes stay bounded.
+		// Ordinary creator failure keeps its synchronous accounting release.
+		// A forced abort of an in-flight Init keeps the reservation until
+		// retirement, because that Init may still own the scratch file.
 		e.m.unaccount(e)
 	}
 	e.m.maybeRetire(e)

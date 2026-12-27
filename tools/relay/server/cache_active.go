@@ -783,6 +783,7 @@ func (s *activeSource) ReadSection(ctx context.Context, offset, size int64, exte
 // than the object, so they keep their meaning and are never retried.
 func activeRangeFallbackEligible(err error) bool {
 	return err != nil &&
+		!isUpstreamStall(err) &&
 		!errors.Is(err, context.Canceled) &&
 		!errors.Is(err, context.DeadlineExceeded) &&
 		!errors.Is(err, httpadapter.ErrClosed) &&
@@ -884,6 +885,12 @@ func sendActiveExtent(ctx context.Context, extents chan<- tiered.Extent, end int
 // bytes behind this entry cannot be completed by another reader, so keeping the
 // entry for the idle timeout would only serve failures.
 func (s *activeSource) terminal(ctx context.Context, err error) error {
+	if isUpstreamStall(err) {
+		if s.entry != nil {
+			s.entry.Fail(err)
+		}
+		return err
+	}
 	if err == nil ||
 		(ctx != nil && ctx.Err() != nil) ||
 		errors.Is(err, context.Canceled) ||
@@ -1049,6 +1056,10 @@ func (s *Server) deliverImmutableActive(w http.ResponseWriter, r *http.Request, 
 // reader. A client that went away cancels its downstream context; that says
 // nothing about the shared bytes and must not evict a healthy entry.
 func failActiveDelivery(entry *activecache.Entry, err error) {
+	if isUpstreamStall(err) {
+		entry.Fail(err)
+		return
+	}
 	if err == nil ||
 		errors.Is(err, context.Canceled) ||
 		errors.Is(err, context.DeadlineExceeded) ||

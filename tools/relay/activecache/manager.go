@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -35,12 +36,18 @@ var (
 	ErrInvalidSize = errors.New("activecache: invalid declared size")
 	// ErrAborted marks an entry the creator abandoned before Init.
 	ErrAborted = errors.New("activecache: entry aborted")
+	// ErrMaxAge marks an unfinished assembly forcibly aborted at its deadline.
+	ErrMaxAge = errors.New("activecache: entry exceeded max age")
 	// ErrExpectationConflict means the entry already carries a different digest
 	// expectation, derived from its key or set earlier by its creator.
 	ErrExpectationConflict = errors.New("activecache: digest expectation conflict")
 )
 
-const scratchPrefix = "active-"
+const (
+	scratchPrefix = "active-"
+	// DefaultMaxAge bounds an assembly even when a reader keeps a reference.
+	DefaultMaxAge = 6 * time.Hour
+)
 
 // Config describes a Manager. Dir must be the same cache directory the hash
 // store was opened with: Adopt only accepts files under <Dir>/.tmp.
@@ -58,6 +65,9 @@ type Config struct {
 	// before the reaper drops it. Published entries leave the active map at once
 	// and are only closed when their readers release.
 	IdleTimeout time.Duration
+	// MaxAge is the absolute lifetime of an unfinished entry. Zero selects
+	// DefaultMaxAge. Unlike IdleTimeout it applies while references remain.
+	MaxAge time.Duration
 	// DiskWaterMark is the minimum free space that must remain on Dir before a
 	// new entry is admitted. Zero disables the guard.
 	DiskWaterMark int64
@@ -105,6 +115,7 @@ type Manager struct {
 	maxBody     int64
 	maxEntries  int
 	idleTimeout time.Duration
+	maxAge      time.Duration
 	reaperEvery time.Duration
 	space       *diskspace.Checker
 	adopt       adopter
@@ -142,6 +153,12 @@ func New(cfg Config) (*Manager, error) {
 	if cfg.IdleTimeout <= 0 {
 		return nil, fmt.Errorf("activecache: idle timeout must be positive, got %s", cfg.IdleTimeout)
 	}
+	if cfg.MaxAge < 0 {
+		return nil, fmt.Errorf("activecache: max age must not be negative, got %s", cfg.MaxAge)
+	}
+	if cfg.MaxAge == 0 {
+		cfg.MaxAge = DefaultMaxAge
+	}
 	if cfg.DiskWaterMark < 0 {
 		return nil, fmt.Errorf("activecache: disk water mark must not be negative, got %d", cfg.DiskWaterMark)
 	}
@@ -169,7 +186,7 @@ func New(cfg Config) (*Manager, error) {
 		}
 	}
 
-	every := cfg.IdleTimeout / 4
+	every := min(cfg.IdleTimeout, cfg.MaxAge) / 4
 	if every < 10*time.Millisecond {
 		every = 10 * time.Millisecond
 	}
@@ -184,6 +201,7 @@ func New(cfg Config) (*Manager, error) {
 		maxBody:     maxBody,
 		maxEntries:  cfg.MaxEntries,
 		idleTimeout: cfg.IdleTimeout,
+		maxAge:      cfg.MaxAge,
 		reaperEvery: every,
 		space:       diskspace.New(cfg.Dir, cfg.DiskWaterMark, cfg.diskOptions...),
 		adopt:       cfg.Adopt,
@@ -274,6 +292,71 @@ func (m *Manager) Acquire(ctx context.Context, key string) (entry *Entry, create
 	m.live[e] = struct{}{}
 	m.mu.Unlock()
 	return e, true, nil
+}
+
+// EntrySnapshot is one acquireable, unfinished assembly's operational state. It
+// deliberately excludes response metadata and headers: keys identify an entry
+// to the JWT operations endpoint, while the snapshot never exports headers.
+type EntrySnapshot struct {
+	Key          string        `json:"key"`
+	Created      time.Time     `json:"created"`
+	Age          time.Duration `json:"-"`
+	AgeSeconds   float64       `json:"age_seconds"`
+	DeclaredSize int64         `json:"declared_size"`
+	State        string        `json:"state"`
+	Refs         int           `json:"refs"`
+}
+
+// Snapshot copies only byKey entries that can still be acquired and are not
+// published/failed/closed. Published or failed entries with lingering readers
+// therefore cannot pollute active operations or oldest-age telemetry. It performs
+// no filesystem, store, adapter or network operation and returns keys sorted for
+// deterministic JSON.
+func (m *Manager) Snapshot() []EntrySnapshot {
+	if m == nil {
+		return []EntrySnapshot{}
+	}
+	now := time.Now()
+	m.mu.Lock()
+	entries := make([]EntrySnapshot, 0, len(m.byKey))
+	for _, e := range m.byKey {
+		e.mu.Lock()
+		if e.state == statePending || e.state == stateInitializing || e.state == stateReady {
+			age := max(now.Sub(e.created), 0)
+			entries = append(entries, EntrySnapshot{
+				Key:          e.key,
+				Created:      e.created,
+				Age:          age,
+				AgeSeconds:   age.Seconds(),
+				DeclaredSize: e.declaredSize,
+				State:        e.state.String(),
+				Refs:         e.refs,
+			})
+		}
+		e.mu.Unlock()
+	}
+	m.mu.Unlock()
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Key < entries[j].Key })
+	return entries
+}
+
+// Fail forcibly aborts the entry currently acquireable under key. It removes
+// the key and wakes waiters before stopping the PassiveCache and pending source.
+// Existing readers retain their scratch descriptors until Release; retirement remains
+// reference-driven. A missing key returns false.
+func (m *Manager) Fail(key string, err error) bool {
+	if m == nil {
+		return false
+	}
+	key = strings.TrimSpace(key)
+	m.mu.Lock()
+	e := m.byKey[key]
+	m.mu.Unlock()
+	if e == nil {
+		return false
+	}
+	e.abort(err)
+	return true
 }
 
 // Close stops the reaper and closes every live entry. It must be called before
@@ -516,18 +599,11 @@ func (m *Manager) retire(e *Entry) {
 			}
 			e.closeReadyLocked()
 		}
-		pc := e.pc
 		st := e.store
 		cache := e.cache
-		source := e.source
 		e.mu.Unlock()
 
-		if pc != nil {
-			_ = pc.Close()
-		}
-		if source != nil {
-			_ = source.Close()
-		}
+		e.closeUpstream()
 		if st != nil {
 			_ = st.close()
 		}
@@ -564,25 +640,35 @@ func (m *Manager) reapLoop() {
 	}
 }
 
-// reap drops idle entries with no references. Published entries are already out
-// of the active map; failed ones are removed when the last reference leaves.
+// reap enforces two different lifetimes. MaxAge is absolute and aborts an
+// unfinished entry even with readers; IdleTimeout only retires an unreferenced
+// entry. Published entries are already out of the active map, and failed ones
+// leave when their last reference drains.
 func (m *Manager) reap() {
+	now := time.Now()
 	m.mu.Lock()
-	candidates := make([]*Entry, 0)
+	entries := make([]*Entry, 0, len(m.live))
 	for e := range m.live {
-		e.mu.Lock()
-		idle := e.refs == 0 && e.state != statePublished && e.state != stateFailed && e.state != stateClosed
-		e.mu.Unlock()
-		if idle {
-			candidates = append(candidates, e)
-		}
+		entries = append(entries, e)
 	}
 	m.mu.Unlock()
 
-	for _, e := range candidates {
-		if e.idleFor() < m.idleTimeout {
+	for _, e := range entries {
+		e.mu.Lock()
+		created, refs, state := e.created, e.refs, e.state
+		e.mu.Unlock()
+		unfinished := state != statePublished && state != stateFailed && state != stateClosed
+		if unfinished && m.maxAge > 0 && now.Sub(created) >= m.maxAge {
+			// terminate removes the key and wakes initialization waiters before
+			// abort stops the PassiveCache and pending source. Scratch retirement
+			// still waits for refs.
+			e.abort(ErrMaxAge)
 			continue
 		}
+		if !unfinished || refs != 0 || e.idleFor() < m.idleTimeout {
+			continue
+		}
+
 		m.mu.Lock()
 		e.mu.Lock()
 		due := e.refs == 0 && e.state != statePublished && e.state != stateFailed && e.state != stateClosed
