@@ -104,6 +104,30 @@ entries:
         - ${FRR_K8S_CHART_URL}
 `;
 
+const TRUENAS_CSI_CHART_URL =
+  "https://raw.githubusercontent.com/truenas/truenas-csi/master/charts/truenas-csi-1.4.0.tgz";
+const TRUENAS_CSI_INDEX_YAML = `apiVersion: v1
+generated: "2026-12-28T00:00:00Z"
+entries:
+  truenas-csi:
+    - name: truenas-csi
+      version: 1.4.0
+      urls:
+        - ${TRUENAS_CSI_CHART_URL}
+`;
+
+const METRICS_SERVER_CHART_URL =
+  "https://github.com/kubernetes-sigs/metrics-server/releases/download/metrics-server-helm-chart-3.14.0/metrics-server-3.14.0.tgz";
+const METRICS_SERVER_INDEX_YAML = `apiVersion: v1
+generated: "2026-12-28T00:00:00Z"
+entries:
+  metrics-server:
+    - name: metrics-server
+      version: 3.14.0
+      urls:
+        - ${METRICS_SERVER_CHART_URL}
+`;
+
 beforeEach(() => {
   vi.clearAllMocks();
   // Fresh Response per call — the keeper re-fetches the index on each refresh.
@@ -159,9 +183,15 @@ describe("charts mirror", () => {
     expect(res.headers.get("content-type")).toContain("text/plain");
   });
 
-  it("404s on unknown repo", async () => {
-    const res = await charts.fetch(...makeRequest("/charts/does-not-exist"));
-    expect(res.status).toBe(404);
+  it("404s on unknown repos without fetching upstream indexes", async () => {
+    for (const path of [
+      "/charts/does-not-exist",
+      "/charts/does-not-exist/index.yaml",
+    ]) {
+      const res = await charts.fetch(...makeRequest(path));
+      expect(res.status).toBe(404);
+      expect(mockEzfetch).toHaveBeenCalledTimes(0);
+    }
   });
 
   it("fetches upstream index.yaml from the repo's url", async () => {
@@ -307,6 +337,82 @@ describe("charts mirror", () => {
     );
     expect(mockCachedfetch).toHaveBeenCalledWith(FRR_K8S_CHART_URL);
     expect(await tarball.text()).toBe("frr-k8s-tarball");
+  });
+
+  it("registers TrueNAS CSI and mirrors its raw GitHub chart urls", async () => {
+    mockEzfetch.mockImplementation(async (url: string) =>
+      new Response(
+        url === "https://raw.githubusercontent.com/truenas/truenas-csi/master/charts"
+          ? TRUENAS_CSI_INDEX_YAML
+          : INDEX_YAML,
+      ),
+    );
+
+    const metadata = await charts.fetch(...makeRequest("/charts/truenas-csi"));
+    expect(metadata.status).toBe(200);
+    expect(await metadata.json()).toMatchObject({
+      name: "truenas-csi",
+      url: "https://raw.githubusercontent.com/truenas/truenas-csi/master/charts",
+      example_charts: ["truenas-csi"],
+    });
+
+    const index = await charts.fetch(...makeRequest("/charts/truenas-csi/index.yaml"));
+    expect(index.status).toBe(200);
+    expect(mockEzfetch).toHaveBeenCalledWith(
+      "https://raw.githubusercontent.com/truenas/truenas-csi/master/charts",
+      ["index.yaml"],
+    );
+    const body = await index.text();
+    expect(body).not.toContain(TRUENAS_CSI_CHART_URL);
+    const uuid = body.match(
+      /https:\/\/mirs\.uk\/charts\/truenas-csi\/res\/([0-9a-f-]+)\/truenas-csi-1\.4\.0\.tgz/,
+    )?.[1];
+    expect(uuid).toBeTruthy();
+
+    mockCachedfetch.mockResolvedValue(new Response("truenas-csi-tarball"));
+    const tarball = await charts.fetch(
+      ...makeRequest(`/charts/truenas-csi/res/${uuid}/truenas-csi-1.4.0.tgz`),
+    );
+    expect(mockCachedfetch).toHaveBeenCalledWith(TRUENAS_CSI_CHART_URL);
+    expect(await tarball.text()).toBe("truenas-csi-tarball");
+  });
+
+  it("registers metrics-server and mirrors its GitHub release chart urls", async () => {
+    mockEzfetch.mockImplementation(async (url: string) =>
+      new Response(
+        url === "https://kubernetes-sigs.github.io/metrics-server"
+          ? METRICS_SERVER_INDEX_YAML
+          : INDEX_YAML,
+      ),
+    );
+
+    const metadata = await charts.fetch(...makeRequest("/charts/metrics-server"));
+    expect(metadata.status).toBe(200);
+    expect(await metadata.json()).toMatchObject({
+      name: "metrics-server",
+      url: "https://kubernetes-sigs.github.io/metrics-server",
+      example_charts: ["metrics-server"],
+    });
+
+    const index = await charts.fetch(...makeRequest("/charts/metrics-server/index.yaml"));
+    expect(index.status).toBe(200);
+    expect(mockEzfetch).toHaveBeenCalledWith(
+      "https://kubernetes-sigs.github.io/metrics-server",
+      ["index.yaml"],
+    );
+    const body = await index.text();
+    expect(body).not.toContain(METRICS_SERVER_CHART_URL);
+    const uuid = body.match(
+      /https:\/\/mirs\.uk\/charts\/metrics-server\/res\/([0-9a-f-]+)\/metrics-server-3\.14\.0\.tgz/,
+    )?.[1];
+    expect(uuid).toBeTruthy();
+
+    mockCachedfetch.mockResolvedValue(new Response("metrics-server-tarball"));
+    const tarball = await charts.fetch(
+      ...makeRequest(`/charts/metrics-server/res/${uuid}/metrics-server-3.14.0.tgz`),
+    );
+    expect(mockCachedfetch).toHaveBeenCalledWith(METRICS_SERVER_CHART_URL);
+    expect(await tarball.text()).toBe("metrics-server-tarball");
   });
 
   it("rewrites chart urls to absolute mirror res/<uuid>/<filename> urls", async () => {

@@ -100,4 +100,14 @@ export const HelmReposList: HelmRepo[] = [
     url: "https://metallb.github.io/frr-k8s",
     example_charts: ["frr-k8s"],
   },
+  {
+    name: "truenas-csi",
+    url: "https://raw.githubusercontent.com/truenas/truenas-csi/master/charts",
+    example_charts: ["truenas-csi"],
+  },
+  {
+    name: "metrics-server",
+    url: "https://kubernetes-sigs.github.io/metrics-server",
+    example_charts: ["metrics-server"],
+  },
 ];

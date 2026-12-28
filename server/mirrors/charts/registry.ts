@@ -8,8 +8,9 @@
  * path — so this stays a mirror of a known set, not an open proxy. Discovered
  * repos get a slug derived from their url and are mounted alongside the seeds.
  *
- * Mounts are isolate-scoped. A cold isolate re-derives them deterministically
- * from the seed indexes via `ensure` (a bounded, one-shot discovery sweep).
+ * Mounts are isolate-scoped. Dependency repos are mounted when the seed index
+ * that references them is refreshed. `ensure` only resolves an existing mount;
+ * an unknown name is a miss and never triggers upstream work.
  */
 
 import { v5 as uuidv5, NIL as NIL_UUID } from "uuid";
@@ -29,8 +30,6 @@ export class HelmRegistry {
   private readonly keepers = new Map<string, HelmRepoKeeper>();
   /** Normalized upstream repo url → mirror name (seeds + discovered). */
   private readonly urlToName = new Map<string, string>();
-  /** Memoized one-shot cold-isolate discovery sweep. */
-  private discovery?: Promise<void>;
 
   constructor(seeds: HelmRepo[] = HelmReposList) {
     for (const repo of seeds) {
@@ -68,25 +67,12 @@ export class HelmRegistry {
   }
 
   /**
-   * Resolve a repo by name, mounting discovered repos on a cold isolate first.
-   * Seeds and already-mounted repos return immediately; a miss triggers a
-   * bounded discovery sweep (refresh everything, absorb, repeat until stable).
+   * Resolve an existing repo by name. A miss returns undefined without upstream
+   * requests; dependency repos are mounted by `refreshAndMount` when the seed
+   * index that references them is refreshed.
    */
   async ensure(name: string): Promise<HelmRepoKeeper | undefined> {
-    if (this.keepers.has(name)) return this.keepers.get(name);
-    await (this.discovery ??= this.runDiscovery());
     return this.keepers.get(name);
-  }
-
-  private async runDiscovery() {
-    for (let round = 0; round < 5; round++) {
-      const before = this.keepers.size;
-      await Promise.allSettled(
-        [...this.keepers.values()].map((k) => k.waitInitialized()),
-      );
-      for (const keeper of [...this.keepers.values()]) this.absorb(keeper);
-      if (this.keepers.size === before) break; // converged
-    }
   }
 
   /** Refresh a keeper's index, then mount any dependency repos it references. */

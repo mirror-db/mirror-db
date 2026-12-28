@@ -659,6 +659,10 @@ Single path-routed mirror (`/charts/`) hosting many Helm repos, one per entry in
   `generated` (upstream timestamp), `res/<uuid>/info` (original url),
   `res/<uuid>/*` (tarball, streamed + cached via `cachedfetch`). Bare `<repo>`
   returns the repo metadata JSON.
+- An unknown repository name returns 404 without fetching upstream indexes or
+  running a cold-isolate discovery sweep. Dependency repositories are
+  auto-mounted when a seed `index.yaml` refresh references them and are routable
+  in that same isolate.
 - `resMap` is rebuilt deterministically from the same index, so a `res` request
   landing on a cold isolate just re-derives the map (`waitInitialized`). Same
   `uuid` for the same absolute url across isolates → cache hits are stable.
