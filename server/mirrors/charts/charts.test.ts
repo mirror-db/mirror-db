@@ -128,6 +128,18 @@ entries:
         - ${METRICS_SERVER_CHART_URL}
 `;
 
+const EXTERNAL_DNS_CHART_URL =
+  "https://github.com/kubernetes-sigs/external-dns/releases/download/external-dns-helm-chart-1.24.0/external-dns-1.24.0.tgz";
+const EXTERNAL_DNS_INDEX_YAML = `apiVersion: v1
+generated: "2026-12-28T00:00:00Z"
+entries:
+  external-dns:
+    - name: external-dns
+      version: 1.24.0
+      urls:
+        - ${EXTERNAL_DNS_CHART_URL}
+`;
+
 beforeEach(() => {
   vi.clearAllMocks();
   // Fresh Response per call — the keeper re-fetches the index on each refresh.
@@ -413,6 +425,44 @@ describe("charts mirror", () => {
     );
     expect(mockCachedfetch).toHaveBeenCalledWith(METRICS_SERVER_CHART_URL);
     expect(await tarball.text()).toBe("metrics-server-tarball");
+  });
+
+  it("registers external-dns and mirrors its GitHub release chart urls", async () => {
+    mockEzfetch.mockImplementation(async (url: string) =>
+      new Response(
+        url === "https://kubernetes-sigs.github.io/external-dns"
+          ? EXTERNAL_DNS_INDEX_YAML
+          : INDEX_YAML,
+      ),
+    );
+
+    const metadata = await charts.fetch(...makeRequest("/charts/external-dns"));
+    expect(metadata.status).toBe(200);
+    expect(await metadata.json()).toMatchObject({
+      name: "external-dns",
+      url: "https://kubernetes-sigs.github.io/external-dns",
+      example_charts: ["external-dns"],
+    });
+
+    const index = await charts.fetch(...makeRequest("/charts/external-dns/index.yaml"));
+    expect(index.status).toBe(200);
+    expect(mockEzfetch).toHaveBeenCalledWith(
+      "https://kubernetes-sigs.github.io/external-dns",
+      ["index.yaml"],
+    );
+    const body = await index.text();
+    expect(body).not.toContain(EXTERNAL_DNS_CHART_URL);
+    const uuid = body.match(
+      /https:\/\/mirs\.uk\/charts\/external-dns\/res\/([0-9a-f-]+)\/external-dns-1\.24\.0\.tgz/,
+    )?.[1];
+    expect(uuid).toBeTruthy();
+
+    mockCachedfetch.mockResolvedValue(new Response("external-dns-tarball"));
+    const tarball = await charts.fetch(
+      ...makeRequest(`/charts/external-dns/res/${uuid}/external-dns-1.24.0.tgz`),
+    );
+    expect(mockCachedfetch).toHaveBeenCalledWith(EXTERNAL_DNS_CHART_URL);
+    expect(await tarball.text()).toBe("external-dns-tarball");
   });
 
   it("rewrites chart urls to absolute mirror res/<uuid>/<filename> urls", async () => {

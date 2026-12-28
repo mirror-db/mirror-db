@@ -110,4 +110,9 @@ export const HelmReposList: HelmRepo[] = [
     url: "https://kubernetes-sigs.github.io/metrics-server",
     example_charts: ["metrics-server"],
   },
+  {
+    name: "external-dns",
+    url: "https://kubernetes-sigs.github.io/external-dns",
+    example_charts: ["external-dns"],
+  },
 ];
