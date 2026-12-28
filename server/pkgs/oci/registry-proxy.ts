@@ -210,6 +210,25 @@ export async function proxyRegistryRequest(
 
   const incoming = new URL(request.url);
   const path = opts.rewritePath ? opts.rewritePath(incoming.pathname) : incoming.pathname;
+
+  // The API root is only a version check, not a repository operation. GHCR and
+  // GHCR-backed registries such as lscr.io keep answering it with 401 even after
+  // an anonymous token exchange; returning that challenge-free 401 makes Docker
+  // abort before requesting the public manifest. Answer the standard probe
+  // locally instead, while leaving repository authentication unchanged.
+  if (
+    (request.method === "GET" || request.method === "HEAD") &&
+    (path === "/v2" || path === "/v2/")
+  ) {
+    return new Response(request.method === "HEAD" ? null : "{}", {
+      status: 200,
+      headers: {
+        "content-type": "application/json",
+        "docker-distribution-api-version": "registry/2.0",
+      },
+    });
+  }
+
   const upstreamUrl = `https://${opts.upstream}${path}${incoming.search}`;
 
   // Serve immutable digest-addressed content from the Cache API when possible.
@@ -283,9 +302,30 @@ export async function proxyRegistryRequest(
     if (!location) break;
     const next = new URL(location, url);
     const sameHost = next.host === new URL(url).host;
-    response = await send(next.toString(), sameHost ? auth : undefined);
+    // Clear the old token as well as withholding it from this request: a later
+    // same-host hop must not resurrect a token issued by the previous registry.
+    auth = sameHost ? auth : undefined;
+    response = await send(next.toString(), auth);
     url = next.toString();
     hops += 1;
+
+    // lscr.io redirects Docker clients to GHCR, which answers the unauthenticated
+    // hop with its own challenge. Exchange that challenge anonymously; configured
+    // credentials belong to the original upstream and must never be sent to a
+    // redirect target's token realm.
+    if (response.status === 401) {
+      const challenge = parseWwwAuthenticate(response.headers.get("www-authenticate"));
+      if (challenge && challenge.scheme.toLowerCase() === "bearer") {
+        const token = await getToken(challenge, null, fetchImpl, {
+          kv: opts.kv,
+          cachePrefix: opts.tokenCachePrefix,
+        });
+        if (token) {
+          auth = `Bearer ${token}`;
+          response = await send(url, auth);
+        }
+      }
+    }
   }
 
   // Digest-addressed blobs and manifests never change under their digest, so

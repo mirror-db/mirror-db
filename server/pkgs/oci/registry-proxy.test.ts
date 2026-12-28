@@ -38,6 +38,28 @@ const req = (path: string, init?: RequestInit) =>
   new Request(`https://dcr.mirs.uk${path}`, init);
 
 describe("proxyRegistryRequest", () => {
+  it("answers registry API probes locally without an authentication challenge", async () => {
+    const { fetchImpl, calls } = mockFetch(() => {
+      throw new Error("API probes must not contact the upstream registry");
+    });
+
+    for (const method of ["GET", "HEAD"]) {
+      for (const path of ["/v2", "/v2/"]) {
+        const res = await proxyRegistryRequest(req(path, { method }), {
+          upstream: "lscr.io",
+          fetchImpl,
+        });
+
+        expect(res.status).toBe(200);
+        expect(res.headers.get("content-type")).toBe("application/json");
+        expect(res.headers.get("docker-distribution-api-version")).toBe("registry/2.0");
+        expect(res.headers.get("www-authenticate")).toBeNull();
+        expect(await res.text()).toBe(method === "HEAD" ? "" : "{}");
+      }
+    }
+    expect(calls).toHaveLength(0);
+  });
+
   it("passes through an anonymous public pull (first 200)", async () => {
     const { fetchImpl, calls } = mockFetch(
       () => new Response("manifest-body", { status: 200, headers: { "content-type": "application/json" } }),
@@ -121,6 +143,46 @@ describe("proxyRegistryRequest", () => {
     });
 
     expect(res.headers.get("www-authenticate")).toBeNull();
+  });
+
+  it("answers a redirected registry's own Bearer challenge anonymously", async () => {
+    const lscrUrl = "https://lscr.io/v2/linuxserver/nginx/manifests/latest";
+    const ghcrUrl = "https://ghcr.io/v2/linuxserver/nginx/manifests/latest";
+    const challenge =
+      'Bearer realm="https://ghcr.io/token",service="ghcr.io",scope="repository:linuxserver/nginx:pull"';
+    const unauthorized = () =>
+      new Response(null, {
+        status: 401,
+        headers: { "www-authenticate": challenge },
+      });
+    const { fetchImpl, calls } = mockFetch((url, init) => {
+      const auth = authHeader(init);
+      if (url.startsWith("https://ghcr.io/token")) {
+        return new Response(JSON.stringify({ token: "GHCR_TKN" }), { status: 200 });
+      }
+      if (url === lscrUrl && !auth) return unauthorized();
+      if (url === lscrUrl && auth === "Bearer GHCR_TKN") {
+        return new Response(null, { status: 302, headers: { location: ghcrUrl } });
+      }
+      if (url === ghcrUrl && !auth) return unauthorized();
+      if (url === ghcrUrl && auth === "Bearer GHCR_TKN") {
+        return new Response("manifest", { status: 200 });
+      }
+      throw new Error(`unexpected request: ${url}`);
+    });
+
+    const res = await proxyRegistryRequest(req("/v2/linuxserver/nginx/manifests/latest"), {
+      upstream: "lscr.io",
+      fetchImpl,
+    });
+
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("manifest");
+    expect(calls).toHaveLength(6);
+    expect(authHeader(calls[2].init)).toBe("Bearer GHCR_TKN");
+    // The old token never crosses to GHCR; its own challenge is exchanged instead.
+    expect(authHeader(calls[3].init)).toBeNull();
+    expect(authHeader(calls[5].init)).toBe("Bearer GHCR_TKN");
   });
 
   it("follows a relative redirect server-side, keeping auth on the same host", async () => {

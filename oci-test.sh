@@ -14,3 +14,4 @@ pull_rmi quay.mirs.uk/prometheus/busybox:latest
 pull_rmi mcr.mirs.uk/mcr/hello-world:latest
 pull_rmi nvcr.mirs.uk/nvidia/cuda:12.2.0-base-ubuntu22.04
 pull_rmi ocr.mirs.uk/os/oraclelinux:8-slim
+pull_rmi lscr.mirs.uk/linuxserver/nginx:latest

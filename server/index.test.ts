@@ -47,10 +47,10 @@ beforeEach(() => {
 describe("front door — host routing", () => {
   it("routes a subdomain mirror even when the host carries a port", async () => {
     const worker = await loadWorker();
-    // Upstream is stubbed: this test is about routing, not about Docker Hub.
+    // The OCI API probe is local; the spy proves no upstream request is needed.
     const fetchSpy = vi
       .spyOn(globalThis, "fetch")
-      .mockImplementation(async () => new Response("{}", { status: 200 }));
+      .mockImplementation(async () => new Response("upstream", { status: 200 }));
     try {
       // A relay or a dev server on a non-default port must not lose the mirror.
       const res = await worker.fetch(
@@ -59,8 +59,9 @@ describe("front door — host routing", () => {
         }) as any,
       );
       const body = await res.text();
-      expect(body).not.toContain("is not a mirror on this service");
-      expect(fetchSpy).toHaveBeenCalled();
+      expect(res.status).toBe(200);
+      expect(body).toBe("{}");
+      expect(fetchSpy).not.toHaveBeenCalled();
     } finally {
       fetchSpy.mockRestore();
     }
